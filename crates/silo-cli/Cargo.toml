@@ -1,0 +1,20 @@
+[package]
+name = "silo-cli"
+description = "`silo`: builds a program of Cut -- the IR Idyll lowers a program to -- into a native executable on Silo with LLVM, and runs it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "silo"
+path = "src/main.rs"
+
+[dependencies]
+cut.workspace = true
+axcut.workspace = true
+cut-rt.workspace = true
+silo-llvm.workspace = true
+clap = { version = "4.6.1", features = ["derive"] }
+
+[dev-dependencies]
+scratch.workspace = true

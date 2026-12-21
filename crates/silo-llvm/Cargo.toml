@@ -1,0 +1,15 @@
+[package]
+name = "silo-llvm"
+description = "AxCut to LLVM IR, with the AxCut paper's reference counting: what `silo build` compiles a program to."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "silo_llvm"
+path = "src/lib.rs"
+
+[dependencies]
+axcut.workspace = true
+cut-intern.workspace = true
+cut-rt.workspace = true

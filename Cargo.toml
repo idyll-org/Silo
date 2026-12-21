@@ -1,0 +1,45 @@
+# Silo: Idyll's release runtime. A program of Cut -- the IR Idyll lowers a
+# program to -- is lowered to AxCut by the back end it shares with Glade,
+# compiled by LLVM with the AxCut paper's reference counting (`silo-llvm`),
+# and linked with this runtime (`silo`) into an ordinary executable, by the
+# `silo` executable (`silo-cli`).
+#
+# The shared back end -- `cut`, `axcut`, `cut-rt`, `cut-intern` -- is
+# Glade's repository's, at the commit named here. Moving it is moving the ABI
+# both runtimes agree on: the corpus test says whether they still do.
+
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+repository = "https://github.com/idyll-org/Silo"
+
+[workspace.dependencies]
+silo-llvm = { path = "crates/silo-llvm" }
+silo = { path = "crates/silo" }
+cut = { git = "https://github.com/idyll-org/Glade", rev = "e052dd88a67f0e4bb479fddce714c0a0aae2e3d3" }
+axcut = { git = "https://github.com/idyll-org/Glade", rev = "e052dd88a67f0e4bb479fddce714c0a0aae2e3d3" }
+cut-rt = { git = "https://github.com/idyll-org/Glade", rev = "e052dd88a67f0e4bb479fddce714c0a0aae2e3d3" }
+cut-intern = { git = "https://github.com/idyll-org/Glade", rev = "e052dd88a67f0e4bb479fddce714c0a0aae2e3d3" }
+scratch = { git = "https://github.com/idyll-org/Glade", rev = "e052dd88a67f0e4bb479fddce714c0a0aae2e3d3" }
+num-bigint = "0.4"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+panic = "abort"
+
+# A debug `silo` still lowers and compiles whole programs: the back end is
+# optimized in every profile. Debug assertions stay on.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.silo-llvm]
+opt-level = 2

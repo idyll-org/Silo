@@ -1,0 +1,22 @@
+[package]
+name = "silo"
+description = "The runtime of an Idyll program compiled by silo-llvm: blocks counted by reference as in the AxCut paper, primitives, and the native stack. For production, where a program is run for speed rather than stepped through."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "silo"
+path = "src/lib.rs"
+# The static library is what a program links against; the rlib is for tests.
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+# Descriptors, number formatting and the numeric tower's rules, which this
+# runtime must agree with the others about.
+cut-rt.workspace = true
+num-bigint.workspace = true
+# Stackful coroutines: the stack segments effect handlers run on (see
+# `src/segments.rs`). Guard pages, and on Windows the thread information block
+# kept in step so stack probes work -- the fiddly part, done.
+corosensei = "0.3"

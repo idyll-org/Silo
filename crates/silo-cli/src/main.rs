@@ -1,0 +1,174 @@
+//! `silo`: build a program of Cut -- the IR Idyll lowers a program to -- into
+//! a native executable on Silo, Idyll's release runtime, and run it.
+//!
+//! ```text
+//! silo run program.cut [-- ARGS]     build it, and run the executable
+//! silo build program.cut             build it, under target/release/native/silo/
+//! silo emit llvm program.cut         what it is made into, as text
+//! ```
+//!
+//! What a front end needs of a runtime, and what `idyll run --release` runs:
+//! the build says what it is doing on standard error, in lines that start
+//! with a right-aligned verb (`   Lowering`, `    Linking`), and then the
+//! program's output and exit status are its own. A failure of the program's
+//! own is said bare on standard error with status 1; a program that does not
+//! read or lower, or does not build, is said as `error: `, with status 1 too.
+
+mod aot;
+mod artifacts;
+mod cache;
+mod cut;
+mod status;
+
+use clap::{Parser, Subcommand};
+use cut_rt::OptLevel;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "silo",
+    version = env!("SILO_VERSION"),
+    about = "Builds a program of Cut into a native executable on Silo, Idyll's release runtime, and runs it",
+    long_about = None
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Build a program of Cut, and run the executable. A program that
+    /// exports functions to C is built as a library of them, and not run.
+    Run {
+        /// The program, as the text `docs/CUT.md` in Glade's repository
+        /// describes.
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        #[command(flatten)]
+        build: Build,
+        /// What the program is given as its arguments.
+        #[arg(last = true, value_name = "ARGS")]
+        args: Vec<String>,
+    },
+    /// Build a program of Cut into an executable -- or, for one that exports
+    /// functions to C, a library of them -- under `target/release/native/silo/`
+    /// beside it, and say where.
+    Build {
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        #[command(flatten)]
+        build: Build,
+    },
+    /// Print what the program is made into, and build nothing: `inlined`, the
+    /// Cut it is lowered from once its small definitions are inlined; `axcut`,
+    /// the AxCut it is lowered to; or `llvm`, the LLVM IR a build of it
+    /// compiles.
+    Emit {
+        #[arg(value_name = "WHAT", value_parser = ["inlined", "axcut", "llvm"])]
+        what: String,
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        #[command(flatten)]
+        build: Build,
+        /// Write it to this file, rather than printing it.
+        #[arg(short = 'o', long = "output", value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+}
+
+#[derive(clap::Args)]
+struct Build {
+    /// How hard the executable is optimised: 0, 1 or 2.
+    #[arg(
+        short = 'O',
+        long = "opt-level",
+        default_value = "2",
+        value_name = "LEVEL"
+    )]
+    level: u8,
+    /// What to build for: an architecture of this system, or a target triple
+    /// for another, such as `aarch64-linux-android`. What is built for
+    /// another system is built and not run.
+    #[arg(long, value_name = "TARGET")]
+    target: Option<String>,
+}
+
+impl Build {
+    fn level(&self) -> OptLevel {
+        match self.level {
+            0 => OptLevel::O0,
+            1 => OptLevel::O1,
+            _ => OptLevel::O2,
+        }
+    }
+
+    fn target(&self) -> Result<aot::Target, String> {
+        match &self.target {
+            Some(name) => aot::Target::named(name),
+            None => aot::Target::host(),
+        }
+    }
+}
+
+/// Whether `path` is a library a build made, which there is nothing to run of.
+fn is_library(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("dll" | "so" | "dylib" | "a")
+    )
+}
+
+fn main() {
+    status::enable();
+    let code = match Cli::parse().cmd {
+        Cmd::Run { file, build, args } => run(&file, &build, &args),
+        Cmd::Build { file, build } => cut::Place::beside(&file).and_then(|place| {
+            let target = build.target()?;
+            let built = cut::build(&file, &place, build.level(), target)?;
+            status::status("Built", built.display().to_string());
+            Ok(0)
+        }),
+        Cmd::Emit {
+            what,
+            file,
+            build,
+            output,
+        } => build
+            .target()
+            .and_then(|target| cut::emitted(&file, &what, target))
+            .and_then(|text| match &output {
+                Some(to) => artifacts::write_text(to, &text).map(|()| 0),
+                None => {
+                    print!("{text}");
+                    Ok(0)
+                }
+            }),
+    };
+    match code {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            status::error(e);
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `silo run`: build it, and run what was built with `args`, answering the
+/// status to leave with.
+fn run(file: &std::path::Path, build: &Build, args: &[String]) -> Result<i32, String> {
+    let place = cut::Place::beside(file)?;
+    let target = build.target()?;
+    let exe = cut::build(file, &place, build.level(), target)?;
+    // A library is built, and there is nothing to run; nor is there for
+    // another system.
+    if is_library(&exe) || !target.is_host() {
+        status::status("Built", exe.display().to_string());
+        return Ok(0);
+    }
+    std::process::Command::new(&exe)
+        .args(args)
+        .status()
+        .map(|s| status::exit_code(&exe, s))
+        .map_err(|e| format!("{}: {e}", exe.display()))
+}
