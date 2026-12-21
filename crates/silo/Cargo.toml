@@ -10,6 +10,11 @@ name = "silo"
 path = "src/lib.rs"
 # The static library is what a program links against; the rlib is for tests.
 crate-type = ["rlib", "staticlib"]
+# It has no tests of its own -- `silo-cli`'s corpus test runs programs on it
+# -- and a test binary of it alone does not link where the linker insists on
+# every symbol (Windows): it refers to tables the emitted program defines.
+test = false
+doctest = false
 
 [dependencies]
 # Descriptors, number formatting and the numeric tower's rules, which this
