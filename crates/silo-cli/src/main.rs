@@ -46,7 +46,7 @@ enum Cmd {
         #[arg(value_name = "FILE")]
         file: PathBuf,
         #[command(flatten)]
-        build: Build,
+        build: BuildOptions,
         /// What the program is given as its arguments.
         #[arg(last = true, value_name = "ARGS")]
         args: Vec<String>,
@@ -58,7 +58,7 @@ enum Cmd {
         #[arg(value_name = "FILE")]
         file: PathBuf,
         #[command(flatten)]
-        build: Build,
+        build: BuildOptions,
     },
     /// Print what the program is made into, and build nothing: `inlined`, the
     /// Cut it is lowered from once its small definitions are inlined; `axcut`,
@@ -70,7 +70,7 @@ enum Cmd {
         #[arg(value_name = "FILE")]
         file: PathBuf,
         #[command(flatten)]
-        build: Build,
+        build: BuildOptions,
         /// Write it to this file, rather than printing it.
         #[arg(short = 'o', long = "output", value_name = "FILE")]
         output: Option<PathBuf>,
@@ -78,7 +78,7 @@ enum Cmd {
 }
 
 #[derive(clap::Args)]
-struct Build {
+struct BuildOptions {
     /// How hard the executable is optimised: 0, 1 or 2.
     #[arg(
         short = 'O',
@@ -94,7 +94,7 @@ struct Build {
     target: Option<String>,
 }
 
-impl Build {
+impl BuildOptions {
     fn level(&self) -> OptLevel {
         match self.level {
             0 => OptLevel::O0,
@@ -174,7 +174,7 @@ fn command(cli: Cli) -> i32 {
 
 /// `silo run`: build it, and run what was built with `args`, answering the
 /// status to leave with.
-fn run(file: &std::path::Path, build: &Build, args: &[String]) -> Result<i32, String> {
+fn run(file: &std::path::Path, build: &BuildOptions, args: &[String]) -> Result<i32, String> {
     let place = cut::Place::beside(file)?;
     let target = build.target()?;
     let exe = cut::build(file, &place, build.level(), target)?;
@@ -189,4 +189,13 @@ fn run(file: &std::path::Path, build: &Build, args: &[String]) -> Result<i32, St
         .status()
         .map(|s| status::exit_code(&exe, s))
         .map_err(|e| format!("{}: {e}", exe.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_command_line_is_well_formed() {
+        use clap::CommandFactory;
+        super::Cli::command().debug_assert();
+    }
 }
