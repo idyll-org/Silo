@@ -24,6 +24,7 @@
 //! clang: `SILO_CLANG`, or the `clang` on `PATH`; for Android, the NDK's.
 
 use crate::artifacts::{self, Profile};
+use crate::pgo::Pgo;
 use cut_rt::OptLevel;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -336,7 +337,7 @@ fn ios_sdk(os: Os) -> Result<String, String> {
 /// target: `SILO_CLANG` or the `clang` on `PATH`, given `--target`. A build
 /// for Android takes the NDK's, and names the API level in the triple; one
 /// for iOS names the oldest iOS it runs on, and the SDK it links against.
-fn clang_for(target: Target) -> Result<(String, Vec<String>), String> {
+pub fn clang_for(target: Target) -> Result<(String, Vec<String>), String> {
     let set = std::env::var("SILO_CLANG").ok().filter(|c| !c.is_empty());
     if target.os == Os::Android {
         let clang = match set {
@@ -385,9 +386,15 @@ pub fn build_native_of(
     name: &str,
     target: Target,
     inputs: Option<u64>,
+    pgo: &Pgo,
     lowered: impl FnOnce() -> Result<axcut::Program, String>,
 ) -> Result<PathBuf, String> {
-    let dir = native_dir(root, profile, target);
+    let mut dir = native_dir(root, profile, target);
+    // A counted build is a program of its own, and never shares an object or
+    // an executable with the ordinary one.
+    if *pgo == Pgo::Generate {
+        dir = dir.join("instrumented");
+    }
     let exe = dir.join(format!("{name}{}", target.format.exe_suffix()));
     let runtime = runtimes(target)?
         .into_iter()
@@ -416,6 +423,7 @@ pub fn build_native_of(
             .chain(target.triple().bytes())
             .chain(collector.name().bytes())
             .chain(linked_with.iter().copied())
+            .chain(pgo.key())
             // How a program of Cut is lowered, where it is one.
             .chain(
                 std::env::var("IDYLL_CUT_INLINE")
@@ -459,6 +467,35 @@ pub fn build_native_of(
     .map_err(|e| e.msg)?;
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    // Which program this is, for a profile of it: the IR clang is given.
+    let source = format!(
+        "{:016x}",
+        crate::pgo::fnv(
+            units
+                .iter()
+                .flat_map(|u| u.text.bytes())
+                .chain(opt.name().bytes())
+                .chain(target.triple().bytes())
+        )
+    );
+    match pgo {
+        Pgo::Generate => {
+            let _ = std::fs::write(crate::pgo::source_file(&exe), format!("{source}\n"));
+        }
+        Pgo::Use(p) => {
+            let shown = plain_path(&p.path.display().to_string());
+            match crate::pgo::source_of(&p.path) {
+                Some(of) if of != source => crate::status::status(
+                    "Guided",
+                    format!(
+                        "by {shown}, a profile of an older build: what has changed since is unguided"
+                    ),
+                ),
+                _ => crate::status::status("Guided", format!("by {shown}")),
+            }
+        }
+        Pgo::Off => {}
+    }
     // Unchanged module and runtime: the executable there is this one.
     let want = keyed.unwrap_or_else(|| {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -467,6 +504,7 @@ pub fn build_native_of(
             .flat_map(|u| u.text.bytes())
             .chain(opt.name().bytes())
             .chain(linked_with.iter().copied())
+            .chain(pgo.key())
             // How a program of Cut is lowered, where it is one.
             .chain(
                 std::env::var("IDYLL_CUT_INLINE")
@@ -495,7 +533,7 @@ pub fn build_native_of(
     let had = objects_kept(&kept);
     let prints: Vec<String> = units
         .iter()
-        .map(|u| unit_print(&u.text, opt, target))
+        .map(|u| unit_print(&u.text, opt, target, pgo))
         .collect();
     let have: Vec<bool> = modules
         .iter()
@@ -525,7 +563,7 @@ pub fn build_native_of(
             format!("{reused} of {} objects of `{name}`", units.len()),
         );
     }
-    clang_link(&modules, &have, &runtime, &exe, opt, target, library)?;
+    clang_link(&modules, &have, &runtime, &exe, opt, target, library, pgo)?;
     let _ = std::fs::write(&stamp, &want);
     let listed: String = modules
         .iter()
@@ -565,7 +603,7 @@ pub fn cycles() -> Result<silo_llvm::Cycles, String> {
     }
 }
 
-fn unit_print(text: &str, opt: OptLevel, target: Target) -> String {
+fn unit_print(text: &str, opt: OptLevel, target: Target, pgo: &Pgo) -> String {
     // Two hashes of the same bytes, differently seeded: 128 bits between an
     // object and being taken for another's.
     let mut a: u64 = 0xcbf2_9ce4_8422_2325;
@@ -574,6 +612,7 @@ fn unit_print(text: &str, opt: OptLevel, target: Target) -> String {
         .bytes()
         .chain(opt.name().bytes())
         .chain(target.triple().bytes())
+        .chain(pgo.key())
     {
         a ^= u64::from(byte);
         a = a.wrapping_mul(0x0100_0000_01b3);
@@ -657,6 +696,7 @@ pub fn clang_link(
     opt: OptLevel,
     target: Target,
     library: bool,
+    pgo: &Pgo,
 ) -> Result<(), String> {
     let level = match opt {
         OptLevel::O0 => "-O0",
@@ -718,6 +758,7 @@ pub fn clang_link(
                             .arg("-c")
                             .arg("-Wno-override-module")
                             .args(&triple)
+                            .args(pgo.compile_flags())
                             .arg("-o")
                             .arg(&objects[i])
                             .arg(&modules[i]);
@@ -773,8 +814,13 @@ pub fn clang_link(
     cmd.arg(level)
         .arg("-Wno-override-module")
         .args(&triple)
+        .args(pgo.link_flags())
         .arg("-o")
         .arg(exe);
+    // One module is compiled in this step, so it is guided or counted here.
+    if inputs == modules {
+        cmd.args(pgo.compile_flags());
+    }
     if library {
         cmd.arg("-shared");
     }
