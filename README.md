@@ -19,6 +19,8 @@ silo run program.cut -- some arguments       # build it, and run it
 silo build program.cut                       # under target/release/native/silo/
 silo build --target aarch64-linux-android program.cut
 silo emit llvm program.cut                   # what clang is given
+silo run --train p.profdata program.cut      # run it counted, keep a profile
+silo build --profile-use p.profdata program.cut   # a build guided by it
 ```
 
 The build says what it is doing on standard error, in lines that start with

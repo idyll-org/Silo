@@ -112,6 +112,7 @@ pub fn build(
     place: &Place,
     opt: OptLevel,
     target: aot::Target,
+    pgo: &crate::pgo::Pgo,
 ) -> Result<PathBuf, String> {
     aot::build_native_of(
         &place.root,
@@ -120,6 +121,7 @@ pub fn build(
         &place.name,
         target,
         None,
+        pgo,
         || lowered(path),
     )
 }

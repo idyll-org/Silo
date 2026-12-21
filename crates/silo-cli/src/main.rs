@@ -5,6 +5,9 @@
 //! silo run program.cut [-- ARGS]     build it, and run the executable
 //! silo build program.cut             build it, under target/release/native/silo/
 //! silo emit llvm program.cut         what it is made into, as text
+//!
+//! silo run --train p.profdata program.cut   run it counted, and keep a profile
+//! silo build --profile-use p.profdata program.cut   a build guided by it
 //! ```
 //!
 //! What a front end needs of a runtime, and what `idyll run --release` runs:
@@ -18,6 +21,7 @@ mod aot;
 mod artifacts;
 mod cache;
 mod cut;
+mod pgo;
 mod status;
 
 use clap::{Parser, Subcommand};
@@ -47,6 +51,10 @@ enum Cmd {
         file: PathBuf,
         #[command(flatten)]
         build: BuildOptions,
+        /// Build it counted, run it, and merge what the run did into a
+        /// profile here, for `--profile-use` to guide a later build by.
+        #[arg(long, value_name = "PROFILE", conflicts_with_all = ["profile_generate", "profile_use"])]
+        train: Option<PathBuf>,
         /// What the program is given as its arguments.
         #[arg(last = true, value_name = "ARGS")]
         args: Vec<String>,
@@ -92,6 +100,16 @@ struct BuildOptions {
     /// another system is built and not run.
     #[arg(long, value_name = "TARGET")]
     target: Option<String>,
+    /// Build it counted: each run writes what it did to a raw profile, where
+    /// `LLVM_PROFILE_FILE` says (`default.profraw` where it runs, else), for
+    /// `llvm-profdata merge` to make a profile of. Built under
+    /// `instrumented/`, beside the ordinary build.
+    #[arg(long, conflicts_with = "profile_use")]
+    profile_generate: bool,
+    /// Guide the build by a profile of a run, which `--train`, or
+    /// `llvm-profdata merge`, makes.
+    #[arg(long, value_name = "PROFILE")]
+    profile_use: Option<PathBuf>,
 }
 
 impl BuildOptions {
@@ -100,6 +118,14 @@ impl BuildOptions {
             0 => OptLevel::O0,
             1 => OptLevel::O1,
             _ => OptLevel::O2,
+        }
+    }
+
+    fn pgo(&self) -> Result<pgo::Pgo, String> {
+        match &self.profile_use {
+            Some(at) => pgo::Pgo::using(at),
+            None if self.profile_generate => Ok(pgo::Pgo::Generate),
+            None => Ok(pgo::Pgo::Off),
         }
     }
 
@@ -140,10 +166,18 @@ fn main() {
 fn command(cli: Cli) -> i32 {
     status::enable();
     let code = match cli.cmd {
-        Cmd::Run { file, build, args } => run(&file, &build, &args),
+        Cmd::Run {
+            file,
+            build,
+            train: Some(to),
+            args,
+        } => train(&file, &build, &to, &args),
+        Cmd::Run {
+            file, build, args, ..
+        } => run(&file, &build, &args),
         Cmd::Build { file, build } => cut::Place::beside(&file).and_then(|place| {
             let target = build.target()?;
-            let built = cut::build(&file, &place, build.level(), target)?;
+            let built = cut::build(&file, &place, build.level(), target, &build.pgo()?)?;
             status::status("Built", built.display().to_string());
             Ok(0)
         }),
@@ -177,7 +211,7 @@ fn command(cli: Cli) -> i32 {
 fn run(file: &std::path::Path, build: &BuildOptions, args: &[String]) -> Result<i32, String> {
     let place = cut::Place::beside(file)?;
     let target = build.target()?;
-    let exe = cut::build(file, &place, build.level(), target)?;
+    let exe = cut::build(file, &place, build.level(), target, &build.pgo()?)?;
     // A library is built, and there is nothing to run; nor is there for
     // another system.
     if is_library(&exe) || !target.is_host() {
@@ -189,6 +223,62 @@ fn run(file: &std::path::Path, build: &BuildOptions, args: &[String]) -> Result<
         .status()
         .map(|s| status::exit_code(&exe, s))
         .map_err(|e| format!("{}: {e}", exe.display()))
+}
+
+/// `silo run --train`: build it counted, run it with `args`, and merge
+/// what the run did into the profile `to`, answering the program's status.
+/// See `pgo`.
+fn train(
+    file: &std::path::Path,
+    build: &BuildOptions,
+    to: &std::path::Path,
+    args: &[String],
+) -> Result<i32, String> {
+    let place = cut::Place::beside(file)?;
+    let target = build.target()?;
+    if !target.is_host() {
+        return Err(format!(
+            "a training run runs here, so it builds for this system, not `{}`: \
+             build for it with `--profile-generate` and run it there",
+            target.triple()
+        ));
+    }
+    let exe = cut::build(file, &place, build.level(), target, &pgo::Pgo::Generate)?;
+    if is_library(&exe) {
+        return Err(format!(
+            "{} is a library, with nothing of its own to run: build it with \
+             `--profile-generate`, and run what loads it",
+            exe.display()
+        ));
+    }
+    // A directory of its own, emptied first: every process the run starts
+    // writes a raw profile, and only this run's are merged.
+    let raw = exe.with_extension("profraw.d");
+    let _ = std::fs::remove_dir_all(&raw);
+    std::fs::create_dir_all(&raw)
+        .map_err(|e| format!("could not create {}: {e}", raw.display()))?;
+    let raw = std::path::absolute(&raw).unwrap_or(raw);
+    let status = std::process::Command::new(&exe)
+        .args(args)
+        .env("LLVM_PROFILE_FILE", raw.join("%p.profraw"))
+        .status()
+        .map(|s| status::exit_code(&exe, s))
+        .map_err(|e| format!("{}: {e}", exe.display()))?;
+    let found = pgo::raw_in(&raw);
+    if found.is_empty() {
+        return Err(format!(
+            "the run wrote no profile: a program writes it when it exits, so one \
+             that is killed, or aborts, leaves none (it ended with status {status})"
+        ));
+    }
+    let (clang, _) = aot::clang_for(target)?;
+    pgo::merge(&clang, &found, to)?;
+    if let Some(of) = pgo::source_of(&exe) {
+        let _ = std::fs::write(pgo::source_file(to), format!("{of}\n"));
+    }
+    let _ = std::fs::remove_dir_all(&raw);
+    status::status("Trained", aot::plain_path(&to.display().to_string()));
+    Ok(status)
 }
 
 #[cfg(test)]

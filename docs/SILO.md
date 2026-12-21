@@ -850,6 +850,47 @@ that reason too.
 `IDYLL_SIZES=N` says, as a program is compiled, the `N` modules and the `N`
 definitions that came to the most LLVM IR.
 
+## Profile-guided builds
+
+A build ahead of time cannot see which way a branch goes most or which calls
+a program makes most; a run can. Silo keeps what a run saw with **clang's IR
+profile-guided optimisation** (`crates/silo-cli/src/pgo.rs`):
+
+```sh
+silo run --train p.profdata program.cut -- ARGS   # build it counted, run it, keep a profile
+silo build --profile-use p.profdata program.cut   # Guided by p.profdata
+silo run --profile-use p.profdata program.cut
+```
+
+`--train` builds the program with `-fprofile-generate`, under
+`target/release/native/silo/instrumented/` so that a counted object is never
+taken for an ordinary one, runs it with `LLVM_PROFILE_FILE` pointing at a
+directory of its own, and merges what each of its processes wrote with
+`llvm-profdata merge` -- the one beside the clang that compiled it, or
+`SILO_PROFDATA` -- into the file it is given. `--profile-use` compiles every
+unit with `-fprofile-use=`: clang inlines what was called most, lays out
+blocks by the branches taken and moves what never ran out of the way. The
+profile is part of what an object and the executable are known by, so a new
+one compiles them again.
+
+Only the program's own code is counted and guided; the runtime library is
+compiled once, with `silo`.
+
+A profile names a function by a hash of its shape, so one made before an edit
+still guides every function the edit did not change, and clang leaves the rest
+unguided, quietly. `p.profdata.of`, beside the profile, names the program it
+was made from (a hash of the IR clang compiled), and a build of another says
+so: `Guided by p.profdata, a profile of an older build`.
+
+`silo build --profile-generate` makes the counted build alone, for a run
+elsewhere: on a phone, say, built with `--target`, run with
+`LLVM_PROFILE_FILE` set, its `*.profraw` brought back and merged by hand.
+
+Counting needs clang's profile runtime (`libclang_rt.profile`, in
+`libclang-rt-N-dev` on Debian and Ubuntu; LLVM's Windows installer, Xcode and
+the Android NDK carry it) and `llvm-profdata`. A program writes its counts
+when it exits, so a run that is killed or aborts leaves none.
+
 ## Testing
 
 - **Differential:** every program Silo compiles is run on Glade as well, and

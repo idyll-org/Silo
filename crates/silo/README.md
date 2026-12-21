@@ -313,3 +313,4 @@ other and the program does not link, which is the check working.
 | `IDYLL_CYCLES`      | at build time: `tracing` (the default) or `trial`         |
 | `SILO_OVERFLOW_TRACE` | on Windows, at a stack overflow or an access violation, the words on the stack that point into the executable (`docs/RUNTIME.md`) |
 | `SILO_CLANG`       | the clang to compile and link with                        |
+| `SILO_PROFDATA`    | the `llvm-profdata` that `silo run --train` merges a run's profile with (`docs/SILO.md`, "Profile-guided builds") |
