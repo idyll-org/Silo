@@ -32,7 +32,14 @@ and exit status are its own.
 Idyll's install script installs `silo` beside `idyll`, from this repository's
 releases: `edge` is `main` as of its last push, and a version's tag is a
 stable release. `silo` needs clang to build with (`SILO_CLANG` names another;
-for Android, the NDK's). To build it yourself:
+for Android, the NDK's).
+
+Every release lists the SHA-256 of its archives in `SHA256SUMS`, which the
+install script and idyllup check a download against, and each archive has a
+build provenance attestation (`gh attestation verify FILE --repo
+idyll-org/Silo`).
+
+To build it yourself:
 
 ```sh
 cargo build --release -p silo-cli     # target/release/silo
