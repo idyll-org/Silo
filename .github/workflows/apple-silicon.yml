@@ -1,0 +1,49 @@
+# The tests of ci.yml on Apple silicon (macos-latest). Apart from ci, so that
+# a day with no Apple-silicon runner free (GitHub cancels a job it cannot
+# place after 15 minutes) leaves ci green; nothing waits on this.
+
+name: apple silicon
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: apple-silicon-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      # The macos-26 image's Command Line Tools link against an SDK they
+      # cannot read; Xcode's is one they can.
+      - name: Use Xcode's SDK
+        if: runner.os == 'macOS'
+        run: |
+          xcode=$(ls -d /Applications/Xcode_*.app | sort -V | tail -n 1)
+          sdk="$xcode/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+          echo "SDKROOT=$sdk" >> "$GITHUB_ENV"
+          sudo ln -sfn "$sdk" /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk
+      - name: Install Rust
+        run: rustup update stable
+      # `silo` compiles with clang: the Windows images carry LLVM but leave
+      # it off the path.
+      - name: Put LLVM on the path
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo 'C:\Program Files\LLVM\bin' >> "$GITHUB_PATH"
+      # The tests link against the runtime library, which a debug `silo`
+      # finds where this leaves it.
+      - name: Build the runtime library
+        run: cargo build --release -p silo --lib
+      - name: Test
+        run: cargo test --workspace
