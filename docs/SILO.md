@@ -4,8 +4,9 @@
 `idyll run --release` and `idyll build --release`, compile a program with a
 back end of its own, for production: the program is compiled all the way to
 machine code by LLVM, runs on the native stack, and manages its memory by
-reference counting, as the AxCut paper does. There is no bytecode, no
-interpreter and no tracing collector in the executable.
+reference counting, as the AxCut paper does. There is no bytecode and no
+interpreter in the executable, and a collector only where a program can tie a
+[cycle](#cycles), which counting cannot free.
 
 The memory discipline is the paper's:
 
@@ -24,8 +25,12 @@ interpreter for the rest, and the collector the JIT and the debugger share --
 and stays as it is, so the two can be measured against each other on the same
 program.
 
-This document is the design the implementation follows. Where the
-implementation is not there yet, [Stages](#stages) says so.
+**Status: built.** All of this design is in the code, but for one part:
+[units](#units-a-module-at-a-time-and-kept) are not a module each, since Cut
+does not say which module a definition is from. The measurements were taken as
+each part was written, and are not dated: `binarytrees`, `rbtree` and
+`wordfreq` are benchmark programs that are not kept here. Newer ones are in
+`docs/BENCHMARKS.md` in Idyll's repository.
 
 ## Pipeline
 
@@ -52,8 +57,9 @@ what a loop costs. **Inline**: arithmetic and comparison, the length of an
 array or a string, indexing an array, and reading or writing a `Ref` are
 emitted as instructions, with the bounds check where one is needed
 (`emit::inline_prim`). **An entry of its own**: `hash`, `==`, `stringIndexOf`,
-`stringSlice` and a store of a reference into a mutable array take their
-arguments in registers (`emit::direct`). **The generic road**: everything else
+`stringSlice`, `arrayPush`, `arrayConcat`, reading a top-level value and a
+store of a reference into a mutable array take their arguments in registers
+(`emit::direct`). **The generic road**: everything else
 goes through `silo_prim`, which takes its arguments in memory and decodes
 them from their descriptors.
 
@@ -303,8 +309,8 @@ and the build chooses which:
   only to take its roots;
 - **trial deletion**, with `IDYLL_CYCLES=trial` for any build
   (`crates/silo/src/cycles.rs`): no thread, no barrier, and nothing that
-  changes as the program runs, for where a background thread is not wanted; it misses one kind of cycle, and
-  a large cycle is one long pause.
+  changes as the program runs, for where a background thread is not wanted; it
+  misses one kind of cycle, and a large cycle is one long pause.
 
 Counting does everything else under either: it frees what dies the moment it
 dies, and reuse is untouched. The collector only frees what counting left.
@@ -489,7 +495,7 @@ walked with no budget only once the heap has doubled, so the pause is paid for
 by a doubling's worth of allocation and the memory is bounded rather than held
 to exit -- 111 MB on a program that makes 640 MB of giant cyclic garbage.
 Bounding it properly would mean marking incrementally, which means a write
-barrier, which this runtime does not have.
+barrier, which is what a program built for tracing has.
 
 **What is still not caught.** Only a `Ref` and a mutable array are buffered.
 A cycle whose `Ref` is let go of while the cycle is still live, and which
@@ -556,9 +562,8 @@ returns to the nearest native call.
 A frame used any other way -- captured, stored -- is built as an ordinary
 object, and invoked through its method table as any other continuation is.
 
-A frame's code is one function (`mw.F<n>`) that each call site tail-calls
-after its native `call` returns, so a frame reached from many places is
-emitted once.
+A frame's code is one function (`@mw.F.…`) that each call site tail-calls after
+its native `call` returns, so a frame reached from many places is emitted once.
 
 The native stack runs deep: `main` runs on a segment whose reservation is large
 (committed as it is touched), since non-tail recursion over a long list is
@@ -585,9 +590,8 @@ On the native stack those are switches between **stack segments**:
   there -- which is where invoking the operation's continuation is a `ret` into
   the frames the segment kept.
 
-Switching is `corosensei`'s: stackful coroutines on Windows x64, Linux x64 and
-aarch64, with guard pages, and on Windows the thread information block kept in
-step so that stack probes work.
+Switching is `corosensei`'s: stackful coroutines, with guard pages, and on
+Windows the thread information block kept in step so that stack probes work.
 
 The emitted code packs the code after each of the three as a closure of one
 argument (what it captures: the names free in it), calls `silo_enter`,
@@ -696,6 +700,13 @@ first sleep, puts each sleeper back to run when its time comes. A sleeper is
 counted with the calls, as a thread that will wake, and a cancel takes it off
 the timer at once.
 
+**A cancel** (`threadCancel`) asks a thread to stop. It fails at its next
+operation that the runtime answers, or at a safe point (see **Preemption**
+below) if it makes none, and one that is waiting is woken to fail. While a
+release runs, the cancel is held off, but not for ever: sixteen ticks of the
+preemption timer after a safe point first finds the thread cancelled there, the
+release is ended.
+
 **Releases** (`threadDefer`) are kept on the context's
 release stack (`Ctx::exits`), each a reference the context holds and a root
 of the thread's trace. They run where the thread ends (`sched::wind_down`).
@@ -716,9 +727,17 @@ closes what it still owns, after its releases.
 **A heap per thread** (`crates/silo/src/ctx.rs`), so counting needs no
 atomics and no two workers ever touch the same block. What crosses between
 threads is copied (`crates/silo/src/parcel.rs`): the function a thread is
-spawned with and everything it captures, a message, a thread's answer, a `TVar`'s value. Sharing inside a
-value is kept, so what was a DAG arrives as one. A `Ref`, a mutable array or a
-continuation is refused, with the message Glade gives.
+spawned with and everything it captures, a message, a thread's answer. Sharing
+inside a value is kept, so what was a DAG arrives as one. A `Ref`, a mutable
+array or a continuation is refused, with the message Glade gives.
+
+**A compact region** (`crates/silo/src/region.rs`) is the exception: memory
+outside every heap, which any thread reads in place. `compact` copies a value
+into one, and refuses what may change or holds code. A block in a region has a
+count far above any an ordinary block reaches, so that sharing or erasing it
+is seen to touch a region, and moves the region's own count, which is atomic,
+in its place. The region is freed whole when the last reference into it goes.
+Only a program that makes a region, or a `TVar`, is emitted with that test.
 
 **Waiting.** A thread that waits says why in its context and suspends, and
 the worker files it where what it waits for will find it, or puts it straight
@@ -744,8 +763,10 @@ never meet at all.
 A `TVar`'s handle holds the address of the cell, so reading or writing one is
 no lookup; a handle copied to another thread carries the same address. What it
 holds, when that is a word and nothing more -- an `Int`, a `Bool` -- is kept
-as it is rather than as a parcel, so a transaction over numbers allocates
-nothing to commit.
+as it is, so a transaction over numbers allocates nothing to commit. Any other
+value is kept in a compact region: a read copies nothing, and a write copies
+only what the region does not hold already, until the region has grown to four
+times what a fresh copy takes and a new one is started.
 
 **Stacks are pooled.** A segment's or a thread's stack is reserved memory with
 guard pages, which is most of what making one costs, so a finished one is kept
@@ -798,29 +819,30 @@ reads it.
 
 Counting itself is never atomic, in either kind of program: a block belongs to
 one thread's heap, and what crosses between threads is copied, so there is no
-block two threads can count at once. The only atomics are the scheduler's own
-bookkeeping -- what `await` has to hand back, what a channel holds, what a
-`TVar` holds -- which is shared by nature.
+block two threads can count at once. The only atomics are a compact region's
+count, and the scheduler's own bookkeeping -- what `await` has to hand back,
+what a channel holds, what a `TVar` holds -- which is shared by nature.
 
 ## Units: a module at a time, and kept
 
-A program is compiled as many LLVM modules, **a unit for each module of the
-program** -- `Std.Collections.Vector`, `App.Main` -- and several for a
-module with more than two megabytes of functions (`silo_llvm::UNIT`). One
-LLVM module is what LLVM handles worst, and units compile on every core. Every
-definition of AxCut may say which module it was written in
-(`axcut::Def::module`), and what a pass makes of one -- a specialized copy, a
-lifted lambda, a join point -- is of the module that one is. A program lowered
-from Cut says none today, so it is divided by size alone. The files are named
-for what they hold: `<program>.<module>.ll`, with a number after the module
-for each of its units after the first. The first unit, `<program>.ll`, holds
-the tables and the entry points.
+A program is compiled as many LLVM modules, or **units**, each of at most about
+two megabytes of functions (`silo_llvm::UNIT`). One LLVM module is what LLVM
+handles worst, and units compile on every core. They are files beside the
+executable: `<program>.ll`, the first, holds the tables and the entry points,
+and the rest are numbered, `<program>.1.ll`. The LLVM IR is removed once it is
+compiled, unless `SILO_KEEP_IR` is set.
+
+The emitter can do better, and make **a unit for each module of the program**
+-- `Std.Collections.Vector`, `App.Main` -- so that an edit to one module
+changes that module's units and no others. A definition of AxCut has a place
+to say which module it was written in (`axcut::Def::module`). But every program
+comes to Silo as Cut, and Cut does not say, so today a program is divided by
+size alone.
 
 **An object is kept, and compiled again only when its unit's text has
-changed**: beside the objects, `<name>.units`
-says what text each was compiled from. So a unit's text has to be the same
-whenever its module is, which is why nothing in it is numbered across the
-program:
+changed**: beside the objects, `<name>.units` says what text each was compiled
+from. So a unit's text has to be the same whenever what it is made from is,
+which is why nothing in it is numbered across the program:
 
 - a function is named for its definition, `@mw.L.<module>.<name>.<k>`, the
   `k`th block of that name in its module, and its methods and frames after
@@ -829,23 +851,13 @@ program:
   ones it names and no others;
 - a closure's method-table index is read from a constant the first unit
   defines, `@mw.mi…`, since the index is the method's place among every
-  method of the program;
-- and the compiler orders interned strings by their text. By the order they
-  were first seen, which with several threads is a different order each run,
-  two builds of one program differed in where a record kept its fields and in
-  which of two definitions came first.
-
-With that, a build of a large program from unchanged sources reuses every
-object but a handful, and one after an edit to a function in one module
-compiles that module's units and the first: 25 s, for a compiler that took
-78 to build from nothing.
+  method of the program.
 
 What is still numbered across the program is a **constructor's tag**, in the
-order constructors are first used, so a change that uses a constructor
-earlier than any use before it renumbers the ones after. And the text of a
-module depends on what was inlined into it and which copies of its generic
-functions the program asked for, so a change elsewhere can change it for
-that reason too.
+order the program declares them, so a new constructor renumbers the ones after
+it. And the text of a unit depends on what was inlined into it and which copies
+of its generic functions the program asked for, so a change elsewhere can
+change it for that reason too.
 
 `IDYLL_SIZES=N` says, as a program is compiled, the `N` modules and the `N`
 definitions that came to the most LLVM IR.
@@ -893,31 +905,12 @@ when it exits, so a run that is killed or aborts leaves none.
 
 ## Testing
 
-- **Differential:** every program Silo compiles is run on Glade as well, and
-  must answer alike, on the standard library's tests and the examples.
-- **Leaks:** a debug runtime counts live objects, and a program without
-  `Ref`s, mutable arrays or `TVar`s must end with none. It also says how many
-  blocks were acquired at all, which is how the tests see reuse.
-- **A/B:** `glade build --aot` against `silo build`, on the benchmarks.
+- **Idyll's Cut corpus** (`crates/silo-cli/tests/corpus.rs`): every program
+  of Idyll's test corpora and tutorial is built with Silo, and must print and
+  answer what the reference interpreter gave. Glade is held to the same.
+- **Profile-guided builds** (`crates/silo-cli/tests/pgo.rs`): a trained profile
+  guides a build of the same program, which answers as it did.
 
-## Stages
-
-1. **The core, single-threaded:** linearization; data, closures, frames on the
-   native stack; `Int`, `Float` and immediates; the arithmetic and comparison
-   primitives; printing an answer.
-2. **The rest of the values:** strings, arrays, records, `BigInt`, `Ref`s, and
-   the primitives over them.
-3. **Effects:** stack segments, `Enter`/`Detach`/`Reattach`, and the effects
-   that reach the world (`Console`, `Fs`, `Process`, `Time`, `Random`,
-   `Test.fail`).
-4. **Threads:** spawning, channels, STM, the scheduler.
-5. **Parity:** the standard library's tests and every example agree with
-   Glade; then the A/B against Glade.
-
-All five are done: parity was shown on a standard library's 281 tests, which
-pass on Silo, and on its examples, which print on Silo what they print on
-Glade, but for timings and the size of a compact region.
-
-A program is emitted as several LLVM modules of about 2 MB each (see
-`emit::Module::units`), compiled in parallel and linked: as one module, the
-standard library's tests took clang tens of gigabytes.
+`SILO_LEAKS` counts live blocks, for looking by hand: a program without `Ref`s,
+mutable arrays or `TVar`s ends with none. It also says how many blocks were
+acquired at all, which is how reuse is seen.
