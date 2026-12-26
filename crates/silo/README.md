@@ -1,9 +1,10 @@
 # Silo (`silo`): the runtime for programs compiled by LLVM
 
 This is what a program built with `silo build` links against.
-There is no bytecode in that executable, no interpreter and no tracing
-collector: the program is machine code from LLVM, it runs on the native stack,
-and its memory is managed by counting references the way the AxCut paper does.
+There is no bytecode in that executable and no interpreter: the program is
+machine code from LLVM, it runs on the native stack, and its memory is managed
+by counting references the way the AxCut paper does. A program that can tie a
+cycle has a collector as well, for the cycles counting cannot free.
 
 ```sh
 silo build program.cut                       # the executable, under target/release/native/silo/
@@ -14,9 +15,9 @@ idyll test --release                         # a package's tests, on it
 
 The other runtime, `glade`, is the default: a bytecode VM, a JIT and a
 generational collector, which is what the debugger and the REPL need. Both are
-kept, and `benchmarks/README.md` measures them against each other and against
-other languages. `docs/SILO.md` is the design; this file is the part of it worth
-reading first, which is how the counting works.
+kept, and `docs/BENCHMARKS.md` in Idyll's repository measures them against each
+other. [`docs/SILO.md`](../../docs/SILO.md) is the design; this file is the part
+of it worth reading first, which is how the counting works.
 
 ## Counting, and why it is exact
 
@@ -29,7 +30,7 @@ exactly one place it can die, and both are written down as statements before
 any code is emitted.
 
 That form is the AxCut paper's, and the pass that produces it is
-`compiler/silo_llvm/src/linear.rs`.
+`crates/silo-llvm/src/linear.rs`.
 
 ### The environment is linear
 
@@ -159,8 +160,8 @@ collector for what counting cannot free, and the build chooses which
   overwrite keeping the trace right, and the program sweeps a slice at a
   time. It frees every garbage cycle, however large and however it became
   garbage.
-- **Trial deletion**, with `cycles = "trial"` in a profile or
-  `IDYLL_CYCLES=trial` (`silo/src/cycles.rs`), from Bacon and Rajan's
+- **Trial deletion**, with `IDYLL_CYCLES=trial` when it is built
+  (`silo/src/cycles.rs`), from Bacon and Rajan's
   _Concurrent Cycle Collection in Reference Counted Systems_ (ECOOP 2001):
   take a block whose count went down without reaching zero and ask a local
   question -- subtract the references from _inside_ the subgraph it reaches,
@@ -175,7 +176,7 @@ mutable array, and it must store a _reference_: the compiler looks for that,
 and a program without one is emitted with no barrier, no candidate buffering
 in its counting helpers, and no collector in its runtime.
 
-**Pauses are bounded, not amortized away.** A run looks at 64 buffered
+**Trial deletion's pauses are bounded, not amortized away.** A run looks at 64 buffered
 candidates and walks at most 6,000 blocks; past that the mark pass stops and
 puts back exactly what it took, which it can do because it recorded every
 block it coloured. Once the collector starts it keeps going, one bounded run
@@ -194,7 +195,7 @@ budget is one long pause**. Those candidates are put aside and walked with no
 budget only once the heap has doubled — so the pause is paid for by a
 doubling's worth of allocation, and the memory is bounded rather than held to
 exit. Bounding that too would need the mark pass itself to be incremental,
-which needs a write barrier this runtime does not have.
+and so a write barrier, which only a program built for tracing has.
 
 **A program that makes candidates and no cycles pays less and less.** The
 collector starts once 1,024 candidates have gathered. While its runs walk
@@ -203,11 +204,9 @@ round of runs, up to 262,144, and the first run that frees a cycle puts that
 back to 1,024. A candidate that died while it waited is freed without a walk,
 and in a program whose candidates are short-lived that is most of them: an
 interpreter whose every scope is a map of cells, shared with the scopes made
-from it, lets go of a shared cell at every return. a self-hosted front end's CEK machine
-running one `lexer!` call spent 72% of 312 seconds in the collector, which
-freed nothing, and takes 54 seconds since. A doubling of the heap still starts
-a run whatever the count of candidates, so what waiting can cost in memory is
-bounded as before.
+from it, lets go of a shared cell at every return. A doubling of the heap still
+starts a run whatever the count of candidates, so what waiting can cost in
+memory is bounded as before.
 
 **What it does not catch.** Only a `Ref` and a mutable array are kept as
 candidates, because every cycle contains one and the program must have been
@@ -216,14 +215,16 @@ is still alive, and which becomes garbage later when something that is not a
 `Ref` is let go of, is never noticed. Keeping every block that is decremented
 — the algorithm as published — closes that hole and costs 11% of `wordfreq`
 and 27% of `binarytrees` in buffering alone, on programs that never make a
-cycle at all. `SILO_CYCLES` reports what the collector did, and
-`--leaks` still reports what a run really held at exit.
+cycle at all. `SILO_CYCLES` reports what the collector did, and `SILO_LEAKS`
+what a run still held at exit.
 
-### What it cannot do
+### What neither catches
 
-**A continuation that is never resumed leaks what its frames hold.** Discarding
-a suspended stack segment does not unwind it, because the native frames on it
-carry no maps saying which slots hold references.
+**A cycle that runs through a suspended continuation** -- a `Ref` holding a
+continuation whose frames hold the `Ref` -- is kept. A continuation that is
+dropped without being resumed is not a leak: its frames are never unwound, but
+around each call the emitted code links a record of what they hold, and the
+runtime gives that up with the stack (`shadow.rs`).
 
 ## What is in here
 
@@ -234,13 +235,17 @@ carry no maps saying which slots hold references.
 | `cycles.rs`           | trial deletion, the candidate buffer, and what bounds a pause                  |
 | `ctx.rs`              | one green thread's state: its heap, segments, literals, spill area             |
 | `prims.rs`            | the primitives the emitted code does not do inline                             |
-| `native.rs`           | the effects that reach the world: `Console`, `Fs`, `Process`, `Time`, `Random` |
+| `native.rs`           | the effects that reach the world: `Console`, `Fs`, `Process`, `Time`, `Random`, `Log`, `Net`, `Entropy`, and calls into C |
 | `segments.rs`         | effect handlers as stack segments, and where a `handle` ends                   |
+| `shadow.rs`           | what a segment's frames hold, for a continuation that is dropped               |
 | `sched.rs`            | green threads, channels and transactions, M:N over OS threads                  |
 | `parcel.rs`           | copying a value out of one thread's heap and into another's                    |
+| `region.rs`           | compact regions: memory outside every heap, counted as one object              |
 | `value.rs`, `show.rs` | reading a word by its descriptor, and printing one                             |
+| `overflow.rs`         | what a stack overflow says on Windows                                          |
+| `profile.rs`, `memory.rs` | a program's own sampling profile, and what its heaps hold as it runs       |
 
-The compiler half lives in `compiler/silo_llvm`: `linear.rs` is the pass
+The compiler half lives in `crates/silo-llvm`: `linear.rs` is the pass
 described above, and `emit.rs` writes the LLVM IR.
 
 ## The rest of the design, in one paragraph each
@@ -273,8 +278,10 @@ one road inwards is measurable: `binarytrees` against an arena writes a `Ref`
 once per node, and inlining that write took the benchmark from 1.36s to 314ms.
 
 **Threads** are green, M:N over a worker per core, each with a heap of its own
-so counting needs no atomics. What crosses between threads is copied. A thread
-that neither waits nor finishes gives way at a safe point once its turn is up.
+so counting needs no atomics. What crosses between threads is copied, but for
+what is in a compact region, as a `TVar`'s value is: every thread reads it in
+place. A thread that neither waits nor finishes gives way at a safe point once
+its turn is up.
 
 **A program that cannot spawn pays for none of that**: the emitter looks for a
 `spawn`, and finding none, emits no safe points and a spill area that is an
@@ -283,18 +290,17 @@ no thread-local lookup and starts no scheduler at all.
 
 ## Building and testing it
 
-The library is an ordinary cargo crate, built by `silo`'s build script, which builds it into the `silo` executable:
+The library is an ordinary cargo crate. A release build of `silo` builds it
+too, and carries it; a debug one finds the one built here:
 
 ```sh
-cd aot && cargo build --release        # the static library
-cd compiler && cargo test -p silo_llvm --test native
+cargo build --release -p silo --lib    # the static library
+cargo test --workspace
 ```
 
-Those tests compile small programs with `silo_llvm`, link them against this
-library, run them, and check three things: the answer matches the AxCut
-abstract machine's, the program exits cleanly, and `SILO_LEAKS` reports
-nothing live at exit. A program that abandons a continuation is excused the
-last one, for the reason two sections up.
+The tests build each program of Idyll's Cut corpus with `silo`, link it against
+this library, run it, and hold what it prints and its exit status to what the
+reference interpreter gave.
 
 The emitted module and this library must agree about everything above, so the
 library exports a symbol whose name is a hash of both crates' sources
@@ -303,14 +309,30 @@ other and the program does not link, which is the check working.
 
 ## Environment
 
-| variable             | what it does                                              |
-| -------------------- | --------------------------------------------------------- |
-| `IDYLL_THREADS`     | how many OS threads run green threads |
-| `SILO_LEAKS`  | report blocks still held at exit   |
-| `SILO_PRIMS`  | count the primitives a run called, and report them        |
-| `SILO_SLOW_ALLOC` | every allocation and every clean calls the runtime: the fast path off, to measure it or rule it out |
-| `SILO_CYCLES` | the cycle collector's runs or traces, what they freed, and pauses |
-| `IDYLL_CYCLES`      | at build time: `tracing` (the default) or `trial`         |
-| `SILO_OVERFLOW_TRACE` | on Windows, at a stack overflow or an access violation, the words on the stack that point into the executable (`docs/RUNTIME.md`) |
-| `SILO_CLANG`       | the clang to compile and link with                        |
-| `SILO_PROFDATA`    | the `llvm-profdata` that `silo run --train` merges a run's profile with (`docs/SILO.md`, "Profile-guided builds") |
+When a program runs:
+
+| variable              | what it does                                                         |
+| --------------------- | -------------------------------------------------------------------- |
+| `IDYLL_THREADS`       | how many OS threads run green threads                                |
+| `SILO_LEAKS`          | report blocks still held at exit                                     |
+| `SILO_PRIMS`          | count the primitives a run called, and report them                   |
+| `SILO_CYCLES`         | report the collector's runs or traces, what they freed, and pauses   |
+| `SILO_MEMORY`         | say four times a second what the heaps and compact regions hold      |
+| `SILO_PROFILE`        | a file to write a sampling profile to, as addresses                  |
+| `SILO_SLOW_ALLOC`     | every allocation and every clean calls the runtime: the fast path off, to measure it or rule it out |
+| `SILO_POISON`         | fill every freed block with junk and never reuse it, to find a use after a free |
+| `SILO_OVERFLOW_TRACE` | on Windows, at a stack overflow or an access violation, the words on the stack that point into the executable |
+
+When `silo` builds one:
+
+| variable              | what it does                                                         |
+| --------------------- | -------------------------------------------------------------------- |
+| `IDYLL_CYCLES`        | `tracing` (the default) or `trial`                                   |
+| `IDYLL_NO_REUSE`, `IDYLL_NO_BORROW` | build without reuse, or without borrowing, to measure them |
+| `IDYLL_SIZES`         | how many of the largest definitions to list, by their LLVM IR        |
+| `SILO_KEEP_IR`        | keep the LLVM IR beside the executable                               |
+| `SILO_CLANG`          | the clang to compile and link with                                   |
+| `SILO_PROFDATA`       | the `llvm-profdata` that `silo run --train` merges a run's profile with (`docs/SILO.md`, "Profile-guided builds") |
+| `SILO_RUNTIME`        | the runtime library to link, in place of the one `silo` carries      |
+| `ANDROID_NDK_HOME`, `SILO_ANDROID_API` | for Android: where the NDK is, and the API level (24) |
+| `SILO_IOS_MIN`        | for iOS: the oldest version it runs on (15.0)                        |
