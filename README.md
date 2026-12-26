@@ -32,8 +32,8 @@ and exit status are its own.
 
 Idyll's install script installs `silo` beside `idyll`, from this repository's
 releases: `edge` is `main` as of its last push, `nightly` is `main` once a
-day, and a version's tag is a stable release. `silo` needs clang to build with
-(`SILO_CLANG` names another).
+day, and a version's tag is a stable release. `silo` needs clang 14 or newer
+to build with (`SILO_CLANG` names another; for Android, the NDK's).
 
 `silo` carries the runtime library for the system it runs on. Building for
 another takes that system's: `cargo build --release -p silo --target
