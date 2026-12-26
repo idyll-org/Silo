@@ -21,11 +21,11 @@ repository = "https://github.com/idyll-org/Silo"
 [workspace.dependencies]
 silo-llvm = { path = "crates/silo-llvm" }
 silo = { path = "crates/silo" }
-cut = { git = "https://github.com/idyll-org/Glade", rev = "e052dd88a67f0e4bb479fddce714c0a0aae2e3d3" }
-axcut = { git = "https://github.com/idyll-org/Glade", rev = "e052dd88a67f0e4bb479fddce714c0a0aae2e3d3" }
-cut-rt = { git = "https://github.com/idyll-org/Glade", rev = "e052dd88a67f0e4bb479fddce714c0a0aae2e3d3" }
-cut-intern = { git = "https://github.com/idyll-org/Glade", rev = "e052dd88a67f0e4bb479fddce714c0a0aae2e3d3" }
-scratch = { git = "https://github.com/idyll-org/Glade", rev = "e052dd88a67f0e4bb479fddce714c0a0aae2e3d3" }
+cut = { git = "https://github.com/idyll-org/Glade", rev = "2b51d744e07135c7740171a3d6a50cd9bd771342" }
+axcut = { git = "https://github.com/idyll-org/Glade", rev = "2b51d744e07135c7740171a3d6a50cd9bd771342" }
+cut-rt = { git = "https://github.com/idyll-org/Glade", rev = "2b51d744e07135c7740171a3d6a50cd9bd771342" }
+cut-intern = { git = "https://github.com/idyll-org/Glade", rev = "2b51d744e07135c7740171a3d6a50cd9bd771342" }
+scratch = { git = "https://github.com/idyll-org/Glade", rev = "2b51d744e07135c7740171a3d6a50cd9bd771342" }
 num-bigint = "0.4"
 
 [profile.release]
