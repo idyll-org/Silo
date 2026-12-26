@@ -276,11 +276,21 @@ pub extern "C" fn silo_enter(target: Word, body: Word) -> Word {
     });
     let v = drive(segment, Down::Start, handler, Vec::new(), 0);
     crate::shadow::set(record[0] as Word);
-    // The handle is done: carry on where its value was to go, on this stack.
-    match after {
-        0 => v,
-        k => run(k, v),
-    }
+    // The handle is done, and the emitted code carries on where its value was
+    // to go: it asks `silo_after` for that, and calls it once this frame is
+    // gone.
+    cx().after = after;
+    v
+}
+
+/// Where the value of the `handle` that has just ended goes, or `0` to return
+/// it natively: asked for by the emitted code as soon as `silo_enter` answers,
+/// before anything else runs. It is not run from `silo_enter` itself, because
+/// it is all that follows the `handle`: a loop that handles at each turn left
+/// a frame on the stack for each, and overflowed it after a few million.
+#[unsafe(no_mangle)]
+pub extern "C" fn silo_after() -> Word {
+    std::mem::take(&mut cx().after)
 }
 
 /// Take the continuation the `handle`'s value is to go to out of `target`,

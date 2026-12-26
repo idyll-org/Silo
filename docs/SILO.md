@@ -606,9 +606,13 @@ would pile up a stack each. What the lowering does say is where the value of
 the whole `handle` goes: it puts that continuation in the target `Ref` before
 `Enter`. So `silo_enter` takes it out and leaves `0` -- return natively --
 in its place. When the value is produced, whichever stack produces it returns,
-the segment is over, and the runtime carries on with the continuation it took,
-on the stack the `handle` began on. Before this, a program that handled in a
-loop slowed down as it went, with an unfinished segment for every turn.
+the segment is over, and the emitted code asks the runtime for the
+continuation it took (`silo_after`) and gives it the value: a tail call, on the
+stack the `handle` began on, with nothing of the `handle` left there. Before
+this, a program that handled in a loop slowed down as it went, with an
+unfinished segment for every turn; and while the runtime called that
+continuation itself, from `silo_enter`, it left a frame for every turn, and
+three and a half million overflowed the stack.
 
 **The first segments on `main` are large.** A segment's stack is 256 MiB, a
 green thread's size, but up to eight at a time of those on `main` have a

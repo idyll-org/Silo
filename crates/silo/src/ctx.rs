@@ -113,6 +113,9 @@ pub struct Ctx {
     /// A continuation a clause's last act resumed, on its way back to the
     /// `drive` frame that ran the clause: see `crate::segments::Tail`.
     pub(crate) bounce: Option<(Suspended, Word)>,
+    /// Where the value of the `handle` that has just ended goes: see
+    /// `crate::segments::silo_after`.
+    pub(crate) after: Word,
     pub next_handler: u32,
     /// String literals, made once per thread, by their bytes' address.
     pub literals: ByAddress<Word>,
@@ -175,6 +178,7 @@ impl Ctx {
             suspended: Vec::new(),
             parked: Vec::new(),
             bounce: None,
+            after: 0,
             next_handler: 1,
             literals: ByAddress::default(),
             globals: Vec::new(),
