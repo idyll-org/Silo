@@ -776,9 +776,14 @@ pub fn acquire_in(c: *mut crate::ctx::Ctx, words: usize) -> Word {
         // with no budget, so that what it frees takes the whole of
         // `clean_block`; what it leaves is granted afresh at the end.
         h.stop();
-        // Work off what is pending: one step always, more while nothing clean
-        // of this size is to be had.
-        h.step();
+        // Work off what is pending: one step always, and another for each step's
+        // worth of fields this block has room for -- filling it takes as long
+        // as erasing one like it, and a program that makes one big array after
+        // another would otherwise leave each behind faster than it is erased --
+        // and more while nothing clean of this size is to be had.
+        for _ in 0..=words / STEP {
+            h.step();
+        }
         let want = words < CLASSES;
         while want && h.clean[words].is_null() && !h.pending.is_empty() {
             h.step();
@@ -1374,16 +1379,17 @@ impl Heap {
         let n = len(v);
         let to = (from + STEP).min(n);
         let k = kind(v);
-        let refs = k != STRING && k != BIGINT;
+        // The elements of an array of numbers are no more to erase than the
+        // bytes of a string.
+        let plain =
+            k == STRING || k == BIGINT || uniform(v) && field_desc(v, 0) != cut_rt::desc::REF;
+        let refs = !plain;
         if refs && from < to {
             let cycles = crate::cycles::trial();
             if uniform(v) {
-                // One descriptor for every field: either all of them are
-                // references, or none is.
-                if field_desc(v, 0) == cut_rt::desc::REF {
-                    for i in from..to {
-                        self.erase_field(word(v, 2 + i), cycles);
-                    }
+                // One descriptor for every field, which are all references.
+                for i in from..to {
+                    self.erase_field(word(v, 2 + i), cycles);
                 }
             } else {
                 // Sixteen descriptors to a word, each word read once.

@@ -144,8 +144,10 @@ erase ever walks a structure.
   a node per acquisition.
 - **Acquiring** a block for a `let` or a `new` first erases some fields of a
   pending block -- at most a fixed number, so a big array is worked through
-  across many acquisitions -- and a pending block whose fields are all erased
-  is clean. Then it takes a clean block of its size class if there is one,
+  across many acquisitions, and for a block bigger than that as many as it has
+  room for, so that making one big array after another erases them as fast as
+  it makes them -- and a pending block whose fields are all erased is clean.
+  An array of numbers has nothing in it to erase. Then it takes a clean block of its size class if there is one,
   working through more of the pending list while there is not, and fresh
   memory last.
 - **The fast path.** When an acquisition has nothing to do but take a clean
