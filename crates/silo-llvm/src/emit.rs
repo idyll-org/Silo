@@ -1500,6 +1500,25 @@ impl<'p> Module<'p> {
         fp
     }
 
+    /// Give `value` to the continuation of one argument `k`, a tail call:
+    /// returning natively where `k` is the null one.
+    fn answer(&mut self, k: &str, value: &str, f: &mut Fun) -> Result<(), Error> {
+        let (ret, call) = (f.b(), f.b());
+        let z = f.t();
+        f.i(format!("{z} = icmp eq i64 {k}, 0"));
+        f.i(format!("br i1 {z}, label %{ret}, label %{call}"));
+        f.label(&ret);
+        f.i(format!("ret i64 {value}"));
+        f.label(&call);
+        let fp = self.method_ptr(f, k, 0);
+        let ops = [k.to_string(), value.to_string()];
+        let list = self.arg_list(&ops);
+        let r = f.t();
+        f.i(format!("{r} = tail call {} i64 {fp}({list})", self.cc));
+        f.i(format!("ret i64 {r}"));
+        Ok(())
+    }
+
     /// Hand control to `callee` -- after `first`, the object of an invoke --
     /// with `args`. A tail call; unless one of the arguments is a frame not
     /// built, in which case it is a native call whose continuation is null,
@@ -1706,6 +1725,16 @@ impl<'p> Module<'p> {
             };
             let r = f.t();
             f.i(format!("{r} = call i64 @{entry}(i64 {a}, i64 {code})"));
+            if *p == Prim::Enter {
+                // The `handle` is done, and its value goes where the lowering
+                // said it would. That is a tail call from here, not a call of
+                // the runtime's: what follows a `handle` is the rest of the
+                // program, and in a loop it is the next turn, which would run
+                // on top of a frame left by each turn before it.
+                let k = f.t();
+                f.i(format!("{k} = call i64 @silo_after()"));
+                return self.answer(&k, &r, f);
+            }
             f.i(format!("ret i64 {r}"));
             return Ok(());
         }
@@ -2938,6 +2967,7 @@ declare i64 @silo_array_concat(i64, i64)
 declare i32 @silo_run(ptr, i32, ptr)
 declare i32 @silo_run_test(ptr, i64, i32, ptr)
 declare i64 @silo_enter(i64, i64)
+declare i64 @silo_after()
 declare i64 @silo_detach(i64, i64)
 declare i64 @silo_reattach(i64, i64)
 declare i64 @silo_native(ptr, ptr, i64, i64)
