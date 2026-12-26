@@ -617,7 +617,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "silo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "corosensei",
  "cut-rt",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "silo-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axcut",
  "clap",
@@ -638,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "silo-llvm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axcut",
  "cut-intern",
