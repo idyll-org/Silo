@@ -37,7 +37,8 @@ jobs:
         # these repos since 21 December, and a job it never gives a runner
         # ends cancelled and turns the run red. Apple silicon is tested by
         # apple-silicon.yml, which nothing waits on.
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
+        # Ubuntu 22.04 has clang 14, the oldest `silo` compiles with.
+        os: [ubuntu-latest, ubuntu-22.04, macos-15-intel, windows-latest]
     steps:
       - uses: actions/checkout@v4
       # The macos-26 image's Command Line Tools link against an SDK they
