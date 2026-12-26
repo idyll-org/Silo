@@ -686,8 +686,9 @@ fn unit_paths(dir: &Path, name: &str, units: &[silo_llvm::Unit]) -> Vec<PathBuf>
 
 /// Compile the LLVM modules at `modules` -- in parallel, when there are
 /// several -- and link them with the runtime library `runtime` into `exe`,
-/// with clang (or `SILO_CLANG`). One that `have` says is compiled already
-/// is not compiled again: its object is beside where its text would be.
+/// with clang (or `SILO_CLANG`), 14 or newer. One that `have` says is
+/// compiled already is not compiled again: its object is beside where its
+/// text would be.
 pub fn clang_link(
     modules: &[PathBuf],
     have: &[bool],
@@ -705,9 +706,21 @@ pub fn clang_link(
     };
     let (clang, triple) = clang_for(target)?;
     let run = |cmd: &mut Command, what: &Path| -> Result<(), String> {
-        let out = cmd.output().map_err(|e| {
-            format!("could not run {clang}: {e} -- the native backend needs clang, or SILO_CLANG")
-        })?;
+        let output = |cmd: &mut Command| {
+            cmd.output().map_err(|e| {
+                format!(
+                    "could not run {clang}: {e} -- the native backend needs clang, or SILO_CLANG"
+                )
+            })
+        };
+        let mut out = output(cmd)?;
+        // clang 14, which Ubuntu 22.04 and Debian 12 have, reads the IR's
+        // `ptr` only when told to, and says so; 17 no longer knows the flag.
+        if !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("-opaque-pointers mode")
+        {
+            out = output(cmd.args(["-mllvm", "-opaque-pointers"]))?;
+        }
         if !out.status.success() {
             // MSVC's linker says what went wrong on stdout.
             return Err(format!(
