@@ -806,7 +806,9 @@ impl<'p> Module<'p> {
 
     /// The reference into a compact region that `v`, a block whose count was
     /// `rc`, held -- given up when `v` is released without being the last
-    /// reference, if `v` is inside one: see `silo/src/region.rs`.
+    /// reference, if `v` is inside one: see `silo/src/region.rs`. Only a count
+    /// past the floor is asked about, and the runtime asks the block's own bit,
+    /// which is what says (`silo_region_erased`).
     ///
     /// Only after its fields are shared. Those are in the region too, and the
     /// reference `v` gives up may be the region's last: a value read out of a
@@ -3556,10 +3558,15 @@ cand:
         "  br label %done\n"
     };
     // A block inside a compact region carries far more references than it
-    // has, so the count a share or an erase has already loaded says whether
-    // it is touching one -- and the region has to be told, since that is what
-    // keeps it alive while anything points into it. `silo/src/region.rs` says
-    // why, and `silo/src/heap.rs` has the number, which must be this one.
+    // has, so the count a share or an erase has already loaded rules out
+    // nearly every block that is not in one -- and the region has to be told,
+    // since that is what keeps it alive while anything points into it. Past
+    // the floor, word 1's `IN_REGION` bit is what says: an ordinary block may
+    // be shared that often too, and the word before it is no region's
+    // address. `silo/src/region.rs` says why, and `silo/src/heap.rs` has the
+    // number and the bit (`REGION_FLOOR`, `IN_REGION`), which must be these.
+    // A share past the floor calls the runtime, which asks the bit and checks
+    // the count has room (`heap::shared_past_floor`).
     let share_tail = if regions {
         "  %inreg = icmp ugt i32 %rc2, 536870912
   br i1 %inreg, label %rshare, label %done, !prof !0
@@ -3573,11 +3580,18 @@ rshare:
     };
     // The erase side asks before it takes one away, and a block in a region
     // is never a candidate for the cycle collector: a region is closed, and
-    // nothing in it can change.
+    // nothing in it can change. An ordinary block past the floor goes on to
+    // be one, as any other would.
     let erase_tail = if regions {
         format!(
-            "  %inreg = icmp ugt i32 %rc, 536870912
-  br i1 %inreg, label %rerase, label %noreg, !prof !0
+            "  %high = icmp ugt i32 %rc, 536870912
+  br i1 %high, label %rhigh, label %noreg, !prof !0
+rhigh:
+  %rw1a = getelementptr i64, ptr %p, i64 1
+  %rw1 = load i64, ptr %rw1a
+  %rbit = and i64 %rw1, 2097152
+  %inreg = icmp ne i64 %rbit, 0
+  br i1 %inreg, label %rerase, label %noreg
 rerase:
   call void @silo_region_erased(i64 %v)
   br label %done

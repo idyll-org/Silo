@@ -740,10 +740,15 @@ array or a continuation is refused, with the message Glade gives.
 **A compact region** (`crates/silo/src/region.rs`) is the exception: memory
 outside every heap, which any thread reads in place. `compact` copies a value
 into one, and refuses what may change or holds code. A block in a region has a
-count far above any an ordinary block reaches, so that sharing or erasing it
-is seen to touch a region, and moves the region's own count, which is atomic,
-in its place. The region is freed whole when the last reference into it goes.
-Only a program that makes a region, or a `TVar`, is emitted with that test.
+bit in word 1 that says so, and a count biased far above where an ordinary
+block's usually is. Sharing or erasing a block compares its count with a floor
+below every region block's, and only past it asks the bit -- an ordinary block
+may be shared that often too -- and a block in a region moves the region's own
+count, which is atomic, in its place. The region is freed whole when the last
+reference into it goes. Only a program that makes a region, or a `TVar`, is
+emitted with that test. Past the floor a share the runtime makes, or one such
+a program makes, also checks the count has room for another reference, and
+stops the program rather than let it wrap round to "the only one".
 
 **Waiting.** A thread that waits says why in its context and suspends, and
 the worker files it where what it waits for will find it, or puts it straight

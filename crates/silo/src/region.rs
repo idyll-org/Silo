@@ -25,13 +25,15 @@
 //! to be told.
 //!
 //! So it is told, by the same counting every reference already does. A block
-//! inside a region carries [`heap::STICKY`] references more than it has, which
-//! puts its count far above anything an ordinary block reaches; sharing or
-//! erasing one therefore knows, from the count it has already loaded, that it
-//! is touching a region -- see [`heap::REGION_FLOOR`], and
-//! `silo_llvm::emit`'s helpers, which do the same test inline. It then adds
-//! to or takes from the region's own count, and the region is freed when the
-//! last reference into it goes, wherever that happens to be.
+//! inside a region has [`heap::IN_REGION`] set in word 1, and carries
+//! [`heap::STICKY`] references more than it has, which puts its count far
+//! above where an ordinary block's usually is. A share or an erase compares
+//! the count it has already loaded with [`heap::REGION_FLOOR`], and only past
+//! it asks the bit -- the count alone does not say, since an ordinary block
+//! may be shared that often too -- as `silo_llvm::emit`'s helpers do inline.
+//! A block in a region then adds to or takes from the region's own count, and
+//! the region is freed when the last reference into it goes, wherever that
+//! happens to be.
 //!
 //! Each block in a region is laid out behind a word holding the region it
 //! belongs to, so finding the region from a block is one load and no lookup.
@@ -45,9 +47,9 @@
 //! region is ever freed on its own, and the memory goes all at once, which is
 //! what was promised.
 //!
-//! What this costs, said plainly: every program pays the compare that
-//! recognises a region, on the path every share and erase takes, including
-//! every program that never makes a compact. `glade` pays nothing for
+//! What this costs, said plainly: every program pays the compare against the
+//! floor, on the path every share and erase takes, including every program
+//! that never makes a compact; past it, a load of word 1. `glade` pays nothing for
 //! the same thing, because it traces and its region addresses sit above every
 //! heap address. Here the price buys `getCompact` staying O(1) while the
 //! region is still freed the moment the last reference into it goes.
@@ -180,15 +182,15 @@ fn new_region() -> *const Region {
 ///
 /// # Safety
 ///
-/// `v` must be a block inside a region, which its count says (see
-/// [`heap::REGION_FLOOR`]).
+/// `v` must be a block inside a region, which [`heap::IN_REGION`] says. The
+/// word before any other block is not a region's address, whatever its count.
 unsafe fn owner(v: Word) -> *const Region {
     // Safety: the caller's.
     unsafe { *(v as *const Word).sub(1) as *const Region }
 }
 
 /// One more reference into the region holding `v`. Called where a share finds
-/// a count that says the block is in one.
+/// a count past the floor on a block whose bit says it is in one.
 ///
 /// # Safety
 ///
@@ -321,18 +323,23 @@ unsafe fn settled(r: *const Region, by: isize) {
     }
 }
 
-/// What the emitted counting helpers call, having found a count that says the
-/// block is inside a region: see `silo_llvm::emit`.
+/// What the emitted counting helpers call where a share has taken a block's
+/// count past [`heap::REGION_FLOOR`]: the region told, if the block is in
+/// one, and the count checked for room. See `silo_llvm::emit`.
 #[unsafe(no_mangle)]
 pub extern "C" fn silo_region_shared(v: Word) {
-    // Safety: the helper tested the count.
-    unsafe { shared(v) };
+    heap::shared_past_floor(v);
 }
 
+/// What they call where a block whose count was past the floor has lost a
+/// reference: the region told, if the block is in one -- which its bit says,
+/// and its count does not.
 #[unsafe(no_mangle)]
 pub extern "C" fn silo_region_erased(v: Word) {
-    // Safety: as above.
-    unsafe { erased(v) };
+    if heap::in_region(v) {
+        // Safety: its own bit says it is in a region.
+        unsafe { erased(v) };
+    }
 }
 
 /// One more reference into `r`.
@@ -458,13 +465,13 @@ fn room(inside: &mut Inside, need: usize) -> *mut Word {
     at
 }
 
-/// Is `v` a block region `r` already holds? Its count says whether it is in a
+/// Is `v` a block region `r` already holds? Its bit says whether it is in a
 /// region at all, and the word before it which one: two loads, however many
 /// chunks the region has. Looking through the chunks instead made every `add`
 /// to a large region -- a `TVar`'s, which grows with every write -- cost as
 /// much as the region is long, for each block it shared.
 fn holds(r: *const Region, v: Word) -> bool {
-    // Safety: a block whose count says it is inside a region.
+    // Safety: a block whose bit says it is inside a region.
     heap::in_region(v) && unsafe { owner(v) } == r
 }
 
@@ -555,7 +562,7 @@ fn copy(inside: &mut Inside, r: *const Region, v: Word, d: i64) -> Result<Word, 
             0,
             ((heap::len(b) as Word) << 32) | Word::from(heap::STICKY),
         );
-        heap::set_word(new, 1, heap::word(b, 1) & !heap::MARKS);
+        heap::set_word(new, 1, (heap::word(b, 1) & !heap::MARKS) | heap::IN_REGION);
         // A compact inside this one keeps its own region, which this copy of
         // the block now names as well.
         if heap::kind(new) == heap::COMPACT {
