@@ -964,7 +964,7 @@ impl<'p> Module<'p> {
         f.i(format!("{m} = load i64, ptr {index}"));
         if vals.is_empty() {
             let s = f.t();
-            f.i(format!("{s} = shl i64 {m}, 1"));
+            f.i(format!("{s} = shl i64 {m}, 2"));
             let v = f.t();
             f.i(format!("{v} = or i64 {s}, 1"));
             return v;
@@ -1013,7 +1013,7 @@ impl<'p> Module<'p> {
         reuse: Option<&str>,
     ) -> String {
         if vals.is_empty() {
-            return format!("{}", (meta << 1) | 1);
+            return format!("{}", (meta << 2) | 1);
         }
         let n = vals.len();
         let dw = n.div_ceil(16);
@@ -1475,7 +1475,7 @@ impl<'p> Module<'p> {
         f.i(format!("br i1 {odd}, label %{imm}, label %{blk}"));
         f.label(&imm);
         let m1 = f.t();
-        f.i(format!("{m1} = lshr i64 {t}, 1"));
+        f.i(format!("{m1} = lshr i64 {t}, 2"));
         f.i(format!("br label %{join}"));
         f.label(&blk);
         let p = f.ptr(t);
@@ -1587,7 +1587,7 @@ impl<'p> Module<'p> {
         f.i(format!("br i1 {odd}, label %{imm}, label %{blk}"));
         f.label(&imm);
         let t1 = f.t();
-        f.i(format!("{t1} = lshr i64 {s}, 1"));
+        f.i(format!("{t1} = lshr i64 {s}, 2"));
         f.i(format!("br label %{dispatch}"));
         f.label(&blk);
         let p = f.ptr(&s);
@@ -3885,7 +3885,7 @@ entry:
   %odd = icmp ne i64 %low, 0
   br i1 %odd, label %imm, label %blk
 imm:
-  %m1 = lshr i64 %obj, 1
+  %m1 = lshr i64 %obj, 2
   br label %go
 blk:
   %p = inttoptr i64 %obj to ptr
@@ -3907,7 +3907,7 @@ entry:
   %odd = icmp ne i64 %low, 0
   br i1 %odd, label %imm, label %blk
 imm:
-  %m1 = lshr i64 %obj, 1
+  %m1 = lshr i64 %obj, 2
   br label %go
 blk:
   %p = inttoptr i64 %obj to ptr

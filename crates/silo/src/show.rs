@@ -162,8 +162,8 @@ fn is_vector_ctor(name: &str) -> bool {
 
 /// The constructor `v` was built with, if it is data.
 fn ctor_of(v: Word) -> Option<String> {
-    if v & 1 == 1 {
-        return Some(ctor_name((v >> 1) as usize));
+    if heap::is_imm(v) {
+        return Some(ctor_name(heap::imm_of(v) as usize));
     }
     (heap::is_block(v) && heap::kind(v) == heap::DATA).then(|| ctor_name(heap::meta(v) as usize))
 }
@@ -183,8 +183,8 @@ pub fn vector_elems(v: Word) -> Option<Vec<(Word, i64)>> {
     // what is not a vector: which constructors are a vector's is worked out
     // once, so that saying no costs no name.
     static VECTORS: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
-    let tag = if v & 1 == 1 {
-        (v >> 1) as usize
+    let tag = if heap::is_imm(v) {
+        heap::imm_of(v) as usize
     } else if heap::is_block(v) && heap::kind(v) == heap::DATA {
         heap::meta(v) as usize
     } else {
@@ -382,7 +382,11 @@ fn render_data(out: &mut String, v: Word) {
     let f = fields_of(v);
     match name.as_str() {
         "" => {
-            let _ = write!(out, "#{}(..)", if v & 1 == 1 { v >> 1 } else { 0 });
+            let _ = write!(
+                out,
+                "#{}(..)",
+                if heap::is_imm(v) { heap::imm_of(v) } else { 0 }
+            );
         }
         TUPLE => {
             out.push('(');

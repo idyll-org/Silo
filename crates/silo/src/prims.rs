@@ -931,7 +931,7 @@ pub fn hash(v: Val) -> i64 {
                     continue;
                 }
                 if x & 1 == 1 {
-                    let name = show::ctor_name((x >> 1) as usize);
+                    let name = show::ctor_name(heap::imm_of(x) as usize);
                     h.data(&name, 0);
                     continue;
                 }
