@@ -1662,7 +1662,8 @@ impl<'p> Module<'p> {
                 }
                 Extern::BranchPrim(p) => {
                     let (a, b) = (self.val(args[0], env, f)?, self.val(args[1], env, f)?);
-                    let r = self.prim2(*p, &a, &b, args[0], env, f)?;
+                    let right = self.desc(args[1], env);
+                    let r = self.prim2(*p, &a, &b, args[0], &right, env, f)?;
                     let c = f.t();
                     f.i(format!("{c} = icmp ne i64 {r}, 0"));
                     c
@@ -1670,7 +1671,8 @@ impl<'p> Module<'p> {
                 Extern::BranchPrimK(p, lit) => {
                     let a = self.val(args[0], env, f)?;
                     let k = self.literal(lit, f)?;
-                    let r = self.prim2(*p, &a, &k, args[0], env, f)?;
+                    let right = D::Known(lit_desc(lit));
+                    let r = self.prim2(*p, &a, &k, args[0], &right, env, f)?;
                     self.erase_literal(f, &k, lit);
                     let c = f.t();
                     f.i(format!("{c} = icmp ne i64 {r}, 0"));
@@ -1754,8 +1756,9 @@ impl<'p> Module<'p> {
                     return self.stmt(body, &mut inner, f);
                 }
                 match vals.as_slice() {
-                    [a, b] if inline2(*p, self.rep(args[0])) => {
-                        self.prim2(*p, a, b, args[0], env, f)?
+                    [a, b] if self.inline2(*p, args[0], &self.desc(args[1], env)) => {
+                        let right = self.desc(args[1], env);
+                        self.prim2(*p, a, b, args[0], &right, env, f)?
                     }
                     [a] if *p == Prim::Neg && self.rep(args[0]) == Some(Rep::Int) => {
                         let r = f.t();
@@ -1819,8 +1822,9 @@ impl<'p> Module<'p> {
             Extern::PrimK(p, lit) => {
                 let a = self.val(args[0], env, f)?;
                 let k = self.literal(lit, f)?;
-                let r = if inline2(*p, self.rep(args[0])) {
-                    self.prim2(*p, &a, &k, args[0], env, f)?
+                let right = D::Known(lit_desc(lit));
+                let r = if self.inline2(*p, args[0], &right) {
+                    self.prim2(*p, &a, &k, args[0], &right, env, f)?
                 } else if matches!(p, Prim::SetRef) {
                     // `setRef r 0`, `setRef done True`: a counter reset, a
                     // flag set -- as inline as with any other value.
@@ -1984,24 +1988,36 @@ impl<'p> Module<'p> {
         })
     }
 
-    /// A binary primitive done inline: see [`inline2`] for which.
+    /// Is `p` of `left` and an operand described by `right` done inline?
+    /// Only where both are of the kind [`inline2`] says: an `Int` beside a
+    /// `BigInt` is the `BigInt`'s arithmetic, not the `Int`'s.
+    fn inline2(&self, p: Prim, left: Name, right: &D) -> bool {
+        let rep = self.rep(left);
+        inline2(p, rep) && matches!(right, D::Known(k) if rep.and_then(Rep::desc) == Some(*k))
+    }
+
+    /// A binary primitive of `left`, in `a`, and an operand described by
+    /// `right`, in `b`: done inline where [`Module::inline2`] says, and by the
+    /// runtime otherwise.
+    #[allow(clippy::too_many_arguments)]
     fn prim2(
         &mut self,
         p: Prim,
         a: &str,
         b: &str,
         left: Name,
+        right: &D,
         env: &mut HashMap<Name, V>,
         f: &mut Fun,
     ) -> Result<String, Error> {
         let rep = self.rep(left);
-        if !inline2(p, rep) {
+        if !self.inline2(p, left, right) {
             let d = self.desc(left, env);
             return Ok(self.generic(
                 p,
                 &[],
                 &[],
-                &[(a.to_string(), d.clone()), (b.to_string(), d)],
+                &[(a.to_string(), d), (b.to_string(), right.clone())],
                 env,
                 f,
             ));
