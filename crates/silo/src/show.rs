@@ -320,7 +320,11 @@ fn render_ref(out: &mut String, v: Word) {
         out.push_str("<continuation>");
         return;
     }
-    if v & 1 == 1 || heap::kind(v) == heap::DATA {
+    if heap::is_small(v) {
+        let _ = write!(out, "{}", heap::small_of(v));
+        return;
+    }
+    if heap::is_imm(v) || heap::kind(v) == heap::DATA {
         render_data(out, v);
         return;
     }

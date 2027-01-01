@@ -797,6 +797,18 @@ pub fn equal(a: Val, b: Val) -> bool {
                 if x == y {
                     continue;
                 }
+                // A small `BigInt` is equal to no other word, and to no block:
+                // a number that fits is never one. But a block that holds
+                // one is compared by value, not taken on trust.
+                if heap::is_small(x) || heap::is_small(y) {
+                    if heap::is_small(x) && heap::is_small(y) {
+                        return false;
+                    }
+                    match (value::bigint(x), value::bigint(y)) {
+                        (Some(p), Some(q)) if p == q => continue,
+                        _ => return false,
+                    }
+                }
                 // Two strings, where they are.
                 if heap::is_block(x)
                     && heap::is_block(y)
@@ -930,7 +942,11 @@ pub fn hash(v: Val) -> i64 {
                     stack.extend(xs.into_iter().rev().map(|(p, d)| Work::Val(val(p, d))));
                     continue;
                 }
-                if x & 1 == 1 {
+                if heap::is_small(x) {
+                    h.int(heap::small_of(x));
+                    continue;
+                }
+                if heap::is_imm(x) {
                     let name = show::ctor_name(heap::imm_of(x) as usize);
                     h.data(&name, 0);
                     continue;
