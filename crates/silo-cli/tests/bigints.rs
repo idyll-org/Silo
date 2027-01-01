@@ -535,3 +535,232 @@ fn dividing_a_small_bigint_by_zero_fails() {
         assert!(err.contains(msg), "{op}: {err}");
     }
 }
+
+/// Arithmetic and comparison of small `BigInt`s are done inline: a loop of
+/// them calls the runtime for none of it, and makes no block.
+#[test]
+fn small_bigint_arithmetic_is_inline() {
+    let cut = "cut 0
+entry t:M/main
+answer str
+
+def t:M/count (n: ptr, acc: ptr; k: ptr) ! {} =
+  prim eq(n, 0; μ̃ u1: unit.
+    prim lt(n, acc; μ̃ b: bool.
+      prim if(b; μ̃ u3: unit.
+        prim sub(n, 1; μ̃ m: ptr.
+          prim mul(n, 2; μ̃ d: ptr.
+            prim div(d, 2; μ̃ e: ptr.
+              prim add(acc, e; μ̃ a: ptr.
+                t:M/count(m, a; k))))), μ̃ u4: unit.
+        prim sub(n, 1; μ̃ m: ptr.
+          prim add(acc, n; μ̃ a: ptr.
+            t:M/count(m, a; k))))), μ̃ u2: unit.
+    <acc | k>)
+
+def t:M/main (; k: ptr) =
+  prim toBig(100000; μ̃ n: ptr.
+    prim toBig(0; μ̃ z: ptr.
+      t:M/count(n, z; μ̃ r: ptr.
+        prim toInt(r; μ̃ i: i64.
+          prim display(i; k)))))
+";
+    let dir = scratch::scratch!("silo-bigints-inline-{}", std::process::id());
+    let file = dir.join("Count.cut");
+    std::fs::write(&file, cut).expect("written");
+    let out = Command::new(env!("CARGO_BIN_EXE_silo"))
+        .arg("run")
+        .arg(&file)
+        .env("SILO_PRIMS", "1")
+        .stdin(Stdio::null())
+        .output()
+        .expect("silo runs");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "5000050000");
+    let called: Vec<&str> = err
+        .lines()
+        .filter_map(|l| l.strip_prefix("aot:"))
+        .filter(|l| {
+            let p = l.split_whitespace().nth(1).unwrap_or("");
+            ["Add", "Sub", "Mul", "Div", "Eq", "Lt", "ToInt", "ToBig"].contains(&p)
+                || l.contains("kind 5")
+        })
+        .collect();
+    assert!(called.is_empty(), "called the runtime: {called:?}");
+}
+
+/// A number of up to about 2^125, as a `BigInt`, in steps binding `name`:
+/// `toBig` of it where it is an `Int`, and otherwise built up from `Int`s
+/// by the arithmetic under test.
+fn make(v: i128, name: &str, steps: &mut Vec<(String, &'static str)>) {
+    if let Ok(n) = i64::try_from(v) {
+        steps.push(p("toBig", &n.to_string(), name, "ptr"));
+        return;
+    }
+    let (q, r) = (v.div_euclid(1 << 62), v.rem_euclid(1 << 62));
+    let q = i64::try_from(q).expect("within 2^125");
+    steps.push(p("toBig", &q.to_string(), &format!("{name}q"), "ptr"));
+    steps.push(p(
+        "mul",
+        &format!("{name}q, 4611686018427387904"),
+        &format!("{name}m"),
+        "ptr",
+    ));
+    steps.push(p("add", &format!("{name}m, {r}"), name, "ptr"));
+}
+
+/// Numbers either side of every line the small form and `Int` draw, and
+/// some past them.
+const EDGES: [i128; 22] = [
+    0,
+    1,
+    -1,
+    2,
+    3,
+    -7,
+    (1 << 31) - 1,
+    1 << 31,
+    3_037_000_499,
+    (1 << 61) - 2,
+    (1 << 61) - 1,
+    1 << 61,
+    (1 << 61) + 1,
+    -(1 << 61),
+    -(1 << 61) - 1,
+    (1 << 62) - 1,
+    1 << 62,
+    i64::MAX as i128,
+    i64::MIN as i128,
+    1 << 63,
+    1 << 64,
+    -(1 << 90) + 12345,
+];
+
+/// Every primitive done inline on small `BigInt`s, on pairs of numbers at
+/// and around the edges of the small form -- both `BigInt`s, a `BigInt` and
+/// an `Int` literal either way round, a `BigInt` and an `Int` that is not a
+/// literal -- against the same arithmetic in `i128`.
+#[test]
+fn bigint_arithmetic_agrees_with_i128() {
+    // A small generator of our own, so that every run checks the same pairs.
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut pick = |next: &mut dyn FnMut() -> u64| -> i128 {
+        let e = EDGES[(next() % EDGES.len() as u64) as usize];
+        match next() % 4 {
+            0 => e,
+            1 => e + (next() % 5) as i128 - 2,
+            2 => -e,
+            _ => (next() as i64 >> (next() % 64)) as i128,
+        }
+    };
+    let mut pairs: Vec<(i128, i128)> = Vec::new();
+    for &a in &EDGES {
+        for &b in &[
+            0,
+            1,
+            -1,
+            2,
+            (1 << 61) - 1,
+            -(1 << 61),
+            1 << 61,
+            i64::MAX as i128,
+        ] {
+            pairs.push((a, b));
+            pairs.push((b, a));
+        }
+    }
+    for _ in 0..200 {
+        pairs.push((pick(&mut next), pick(&mut next)));
+    }
+    let show = |b: bool| if b { "True" } else { "False" }.to_string();
+    let mut all = Vec::new();
+    for (a, b) in pairs {
+        let mut steps = Vec::new();
+        make(a, "a", &mut steps);
+        make(b, "b", &mut steps);
+        let mut out: Vec<String> = Vec::new();
+        let mut want: Vec<String> = Vec::new();
+        let mut at = 0;
+        let mut name = |steps: &mut Vec<_>, op: &str, args: String, rep: &str| {
+            at += 1;
+            let r = format!("r{at}");
+            steps.push(p(op, &args, &r, rep));
+            steps.push(p("display", &r, &format!("s{at}"), "str"));
+            out.push(format!("s{at}"));
+        };
+        // The operand pairs: both `BigInt`s, and an `Int` either side where
+        // one of them is one.
+        let mut forms = vec![("a".to_string(), "b".to_string())];
+        if let Ok(y) = i64::try_from(b) {
+            forms.push(("a".to_string(), y.to_string()));
+            steps.push(give(&y.to_string(), "bi", "i64"));
+            forms.push(("a".to_string(), "bi".to_string()));
+        }
+        if let Ok(x) = i64::try_from(a) {
+            forms.push((x.to_string(), "b".to_string()));
+        }
+        for (x, y) in &forms {
+            let arith = [
+                ("add", a.checked_add(b)),
+                ("sub", a.checked_sub(b)),
+                ("mul", a.checked_mul(b)),
+                ("div", (b != 0).then(|| a / b)),
+                ("mod", (b != 0).then(|| a % b)),
+            ];
+            for (op, r) in arith {
+                if let Some(r) = r {
+                    name(&mut steps, op, format!("{x}, {y}"), "ptr");
+                    want.push(r.to_string());
+                }
+            }
+            let cmps = [
+                ("eq", a == b),
+                ("ne", a != b),
+                ("lt", a < b),
+                ("gt", a > b),
+                ("le", a <= b),
+                ("ge", a >= b),
+            ];
+            for (op, r) in cmps {
+                name(&mut steps, op, format!("{x}, {y}"), "bool");
+                want.push(show(r));
+            }
+        }
+        name(&mut steps, "neg", "a".to_string(), "ptr");
+        want.push((-a).to_string());
+        name(&mut steps, "toInt", "a".to_string(), "i64");
+        want.push((a as i64).to_string());
+        steps.push(call("t:M/less", "a, b", "sl", "str"));
+        out.push("sl".to_string());
+        want.push(if a < b { "yes" } else { "no" }.to_string());
+        steps.push(call("t:M/isZero", "a", "sz", "str"));
+        out.push("sz".to_string());
+        want.push(if a == 0 { "yes" } else { "no" }.to_string());
+        let list = out.join(", \" \", ");
+        steps.push(p("concatStrings", &format!("[{list}]"), "s", "str"));
+        all.push((a, b, steps, want.join(" ")));
+    }
+    for (chunk, group) in all.chunks(60).enumerate() {
+        let checks: Vec<Check> = group
+            .iter()
+            .map(|(_, _, steps, _)| Check {
+                steps: steps.clone(),
+                want: "",
+            })
+            .collect();
+        let (out, err, ok) = run(&format!("i128-{chunk}"), &program(&checks));
+        assert!(ok, "{err}");
+        let got: Vec<&str> = out.lines().collect();
+        assert_eq!(got.len(), group.len(), "{out}");
+        for ((a, b, _, want), got) in group.iter().zip(got) {
+            assert_eq!(got, want, "a = {a}, b = {b}");
+        }
+    }
+}
