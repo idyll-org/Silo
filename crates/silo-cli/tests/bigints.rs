@@ -449,6 +449,40 @@ fn checks() -> Vec<Check> {
                 ),
             ],
         ),
+        // In an array, a compact region and a `Ref`, where they are read by
+        // their descriptors: shown, hashed as an array of the `Int`s they
+        // equal, and read back to do arithmetic on.
+        check(
+            "#[5, 4611686018427387904, -3] #[5, 4611686018427387904, -3] True 6 -2",
+            vec![
+                p("toBig", "5", "a", "ptr"),
+                p("toBig", "4611686018427387904", "b", "ptr"),
+                p("toBig", "-3", "c", "ptr"),
+                give("[a, b, c]", "xs", "ptr"),
+                p("compact", "xs", "r", "ptr"),
+                p("getCompact", "r", "ys", "ptr"),
+                give("[5, 4611686018427387904, -3]", "ns", "ptr"),
+                p("hash", "ys", "h1", "i64"),
+                p("hash", "ns", "h2", "i64"),
+                p("eq", "h1, h2", "e", "bool"),
+                p("arrayGet", "ys, 0", "y0", "ptr"),
+                p("add", "y0, 1", "z", "ptr"),
+                p("newRef", "c", "cell", "ptr"),
+                p("getRef", "cell", "g", "ptr"),
+                p("add", "g, 1", "w", "ptr"),
+                p("show", "xs", "s1", "str"),
+                p("show", "ys", "s2", "str"),
+                p("display", "e", "s3", "str"),
+                p("display", "z", "s4", "str"),
+                p("display", "w", "s5", "str"),
+                p(
+                    "concatStrings",
+                    "[s1, \" \", s2, \" \", s3, \" \", s4, \" \", s5]",
+                    "s",
+                    "str",
+                ),
+            ],
+        ),
         // A loop whose numbers start small and end up blocks: fib 100.
         check(
             "354224848179261915075",

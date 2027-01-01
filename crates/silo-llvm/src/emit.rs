@@ -2206,7 +2206,7 @@ impl<'p> Module<'p> {
                 let ka = Self::big_op(self.rep(*x))?;
                 let wanted = match (p, ka) {
                     (Prim::ToInt, Big::Big) => Rep::Int,
-                    (Prim::ToBig | Prim::Neg, _) => Rep::Ref,
+                    (Prim::ToBig, Big::Int) | (Prim::Neg, Big::Big) => Rep::Ref,
                     _ => return None,
                 };
                 if answer != Some(wanted) {
@@ -2392,8 +2392,8 @@ impl<'p> Module<'p> {
         w
     }
 
-    /// `toInt` of a `BigInt`, `toBig` of an `Int`, or `neg` of either, where
-    /// the `BigInt` is small: see [`Module::big2`].
+    /// `toInt` or `neg` of a `BigInt`, where it is small, or `toBig` of an
+    /// `Int`, where that is: see [`Module::big2`].
     fn big1(&mut self, p: Prim, a: &str, ka: Big, env: &HashMap<Name, V>, f: &mut Fun) -> String {
         let (fast, slow, done) = (f.b(), f.b(), f.b());
         if ka == Big::Big {
@@ -2422,18 +2422,10 @@ impl<'p> Module<'p> {
             }
             Prim::ToBig => self.retag(f, &x, &slow, &done, &mut from),
             _ => {
-                // `neg`: only `-MIN`, of an `Int`, overflows 64 bits, and
-                // `-(-2^61)` is not small; the check that it is covers both.
-                let pair = f.t();
-                f.i(format!(
-                    "{pair} = call {{ i64, i1 }} @llvm.ssub.with.overflow.i64(i64 0, i64 {x})"
-                ));
-                let (r, o) = (f.t(), f.t());
-                f.i(format!("{r} = extractvalue {{ i64, i1 }} {pair}, 0"));
-                f.i(format!("{o} = extractvalue {{ i64, i1 }} {pair}, 1"));
-                let go = f.b();
-                f.i(format!("br i1 {o}, label %{slow}, label %{go}, !prof !1"));
-                f.label(&go);
+                // `neg`, of a small one: no overflow of 64 bits, but
+                // `-(-2^61)` is not small, which the check covers.
+                let r = f.t();
+                f.i(format!("{r} = sub i64 0, {x}"));
                 self.retag(f, &r, &slow, &done, &mut from)
             }
         };
