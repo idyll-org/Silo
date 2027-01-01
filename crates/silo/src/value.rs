@@ -4,7 +4,7 @@
 use crate::heap::{self, Word};
 use cut_rt::desc;
 use cut_rt::num::{Num, Width};
-use num_bigint::{BigInt, Sign};
+use num_bigint::{BigInt, BigUint, Sign};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Val {
@@ -89,7 +89,12 @@ pub fn num(v: Val) -> Option<Num> {
     })
 }
 
+/// The `BigInt` `w` is, in either form: a small one's word (see
+/// `heap::small`) or a block.
 pub fn bigint(w: Word) -> Option<BigInt> {
+    if heap::is_small(w) {
+        return Some(BigInt::from(heap::small_of(w)));
+    }
     if !heap::is_block(w) || heap::kind(w) != heap::BIGINT {
         return None;
     }
@@ -98,15 +103,28 @@ pub fn bigint(w: Word) -> Option<BigInt> {
         PLUS => Sign::Plus,
         _ => Sign::Minus,
     };
-    let bytes: Vec<u8> = (0..heap::len(w))
-        .flat_map(|i| heap::field(w, i).to_le_bytes())
+    let digits: Vec<u32> = (0..heap::len(w))
+        .flat_map(|i| {
+            let l = heap::field(w, i);
+            [l as u32, (l >> 32) as u32]
+        })
         .collect();
-    Some(BigInt::from_bytes_le(sign, &bytes))
+    Some(BigInt::from_biguint(sign, BigUint::new(digits)))
 }
 
-/// A `BigInt`: 64-bit limbs, least significant first, no zero limb on top --
-/// the one representation each number has, so equality compares words.
+/// Is `w` a `BigInt`, in either form?
+pub fn is_bigint(w: Word) -> bool {
+    heap::is_small(w) || heap::is_block(w) && heap::kind(w) == heap::BIGINT
+}
+
+/// A `BigInt`: a word when it is small enough (`heap::small`), and otherwise
+/// a block of 64-bit limbs, least significant first, no zero limb on top. So
+/// each number has the one representation, and equal numbers are equal words
+/// or blocks of equal words.
 pub fn new_bigint(n: &BigInt) -> Word {
+    if let Some(w) = i64::try_from(n).ok().and_then(heap::small) {
+        return w;
+    }
     let meta = match n.sign() {
         Sign::NoSign => ZERO,
         Sign::Plus => PLUS,

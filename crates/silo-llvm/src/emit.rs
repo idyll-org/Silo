@@ -964,7 +964,7 @@ impl<'p> Module<'p> {
         f.i(format!("{m} = load i64, ptr {index}"));
         if vals.is_empty() {
             let s = f.t();
-            f.i(format!("{s} = shl i64 {m}, 1"));
+            f.i(format!("{s} = shl i64 {m}, 2"));
             let v = f.t();
             f.i(format!("{v} = or i64 {s}, 1"));
             return v;
@@ -1013,7 +1013,7 @@ impl<'p> Module<'p> {
         reuse: Option<&str>,
     ) -> String {
         if vals.is_empty() {
-            return format!("{}", (meta << 1) | 1);
+            return format!("{}", (meta << 2) | 1);
         }
         let n = vals.len();
         let dw = n.div_ceil(16);
@@ -1475,7 +1475,7 @@ impl<'p> Module<'p> {
         f.i(format!("br i1 {odd}, label %{imm}, label %{blk}"));
         f.label(&imm);
         let m1 = f.t();
-        f.i(format!("{m1} = lshr i64 {t}, 1"));
+        f.i(format!("{m1} = lshr i64 {t}, 2"));
         f.i(format!("br label %{join}"));
         f.label(&blk);
         let p = f.ptr(t);
@@ -1587,7 +1587,7 @@ impl<'p> Module<'p> {
         f.i(format!("br i1 {odd}, label %{imm}, label %{blk}"));
         f.label(&imm);
         let t1 = f.t();
-        f.i(format!("{t1} = lshr i64 {s}, 1"));
+        f.i(format!("{t1} = lshr i64 {s}, 2"));
         f.i(format!("br label %{dispatch}"));
         f.label(&blk);
         let p = f.ptr(&s);
@@ -1662,7 +1662,8 @@ impl<'p> Module<'p> {
                 }
                 Extern::BranchPrim(p) => {
                     let (a, b) = (self.val(args[0], env, f)?, self.val(args[1], env, f)?);
-                    let r = self.prim2(*p, &a, &b, args[0], env, f)?;
+                    let right = self.desc(args[1], env);
+                    let r = self.prim2(*p, &a, &b, args[0], &right, env, f)?;
                     let c = f.t();
                     f.i(format!("{c} = icmp ne i64 {r}, 0"));
                     c
@@ -1670,7 +1671,8 @@ impl<'p> Module<'p> {
                 Extern::BranchPrimK(p, lit) => {
                     let a = self.val(args[0], env, f)?;
                     let k = self.literal(lit, f)?;
-                    let r = self.prim2(*p, &a, &k, args[0], env, f)?;
+                    let right = D::Known(lit_desc(lit));
+                    let r = self.prim2(*p, &a, &k, args[0], &right, env, f)?;
                     self.erase_literal(f, &k, lit);
                     let c = f.t();
                     f.i(format!("{c} = icmp ne i64 {r}, 0"));
@@ -1754,8 +1756,9 @@ impl<'p> Module<'p> {
                     return self.stmt(body, &mut inner, f);
                 }
                 match vals.as_slice() {
-                    [a, b] if inline2(*p, self.rep(args[0])) => {
-                        self.prim2(*p, a, b, args[0], env, f)?
+                    [a, b] if self.inline2(*p, args[0], &self.desc(args[1], env)) => {
+                        let right = self.desc(args[1], env);
+                        self.prim2(*p, a, b, args[0], &right, env, f)?
                     }
                     [a] if *p == Prim::Neg && self.rep(args[0]) == Some(Rep::Int) => {
                         let r = f.t();
@@ -1819,8 +1822,15 @@ impl<'p> Module<'p> {
             Extern::PrimK(p, lit) => {
                 let a = self.val(args[0], env, f)?;
                 let k = self.literal(lit, f)?;
-                let r = if inline2(*p, self.rep(args[0])) {
-                    self.prim2(*p, &a, &k, args[0], env, f)?
+                let right = D::Known(lit_desc(lit));
+                let answer = results.first().and_then(|r| self.rep(*r));
+                let big = Self::big_op(self.rep(args[0])).zip(Self::big_lit(lit));
+                let r = if let Some((ka, kb)) = big.filter(|(ka, kb)| {
+                    big2(*p, *ka, *kb) && (compares(*p) || answer == Some(Rep::Ref))
+                }) {
+                    self.big2(*p, &a, ka, &k, kb, env, f)
+                } else if self.inline2(*p, args[0], &right) {
+                    self.prim2(*p, &a, &k, args[0], &right, env, f)?
                 } else if matches!(p, Prim::SetRef) {
                     // `setRef r 0`, `setRef done True`: a counter reset, a
                     // flag set -- as inline as with any other value.
@@ -1976,6 +1986,11 @@ impl<'p> Module<'p> {
                 f.i(format!("{r} = call i64 @silo_text(ptr {g}, i64 {len})"));
                 r
             }
+            // A small one is a word (`n << 2 | 3`: see [`Module::big2`]),
+            // and only a bigger one a block the runtime makes.
+            Lit::BigInt(n) if (-(1i64 << 61)..1i64 << 61).contains(n) => {
+                ((*n << 2) | 3).to_string()
+            }
             Lit::BigInt(n) => {
                 let r = f.t();
                 f.i(format!("{r} = call i64 @silo_bigint(i64 {n})"));
@@ -1984,24 +1999,47 @@ impl<'p> Module<'p> {
         })
     }
 
-    /// A binary primitive done inline: see [`inline2`] for which.
+    /// Is `p` of `left` and an operand described by `right` done inline?
+    /// Only where both are of the kind [`inline2`] says: an `Int` beside a
+    /// `BigInt` is the `BigInt`'s arithmetic, not the `Int`'s.
+    fn inline2(&self, p: Prim, left: Name, right: &D) -> bool {
+        let rep = self.rep(left);
+        inline2(p, rep) && matches!(right, D::Known(k) if rep.and_then(Rep::desc) == Some(*k))
+    }
+
+    /// A binary primitive of `left`, in `a`, and an operand described by
+    /// `right`, in `b`: done inline where [`Module::inline2`] says, and by the
+    /// runtime otherwise.
+    #[allow(clippy::too_many_arguments)]
     fn prim2(
         &mut self,
         p: Prim,
         a: &str,
         b: &str,
         left: Name,
+        right: &D,
         env: &mut HashMap<Name, V>,
         f: &mut Fun,
     ) -> Result<String, Error> {
         let rep = self.rep(left);
-        if !inline2(p, rep) {
+        let kb = match right {
+            D::Known(k) if *k == desc::REF => Some(Big::Big),
+            D::Known(k) if *k == desc::INT => Some(Big::Int),
+            _ => None,
+        };
+        if let Some((ka, kb)) = Self::big_op(rep).zip(kb)
+            && compares(p)
+            && big2(p, ka, kb)
+        {
+            return Ok(self.big2(p, a, ka, b, kb, env, f));
+        }
+        if !self.inline2(p, left, right) {
             let d = self.desc(left, env);
             return Ok(self.generic(
                 p,
                 &[],
                 &[],
-                &[(a.to_string(), d.clone()), (b.to_string(), d)],
+                &[(a.to_string(), d), (b.to_string(), right.clone())],
                 env,
                 f,
             ));
@@ -2125,6 +2163,284 @@ impl<'p> Module<'p> {
         }
     }
 
+    /// How an operand of representation `rep` takes part in `BigInt`
+    /// arithmetic, if it can.
+    fn big_op(rep: Option<Rep>) -> Option<Big> {
+        match rep {
+            Some(Rep::Ref) => Some(Big::Big),
+            Some(Rep::Int) => Some(Big::Int),
+            _ => None,
+        }
+    }
+
+    /// [`Module::big_op`] of a literal operand.
+    fn big_lit(l: &Lit) -> Option<Big> {
+        match l {
+            Lit::Int(_) | Lit::AnyInt(..) => Some(Big::Int),
+            Lit::BigInt(_) => Some(Big::Big),
+            _ => None,
+        }
+    }
+
+    /// `p` of named operands, done inline where they are `BigInt`s -- or
+    /// `Int`s beside one -- small enough to be words. See [`Module::big2`].
+    fn big_prim(
+        &mut self,
+        p: Prim,
+        args: &[Name],
+        vals: &[String],
+        result: Option<Name>,
+        env: &HashMap<Name, V>,
+        f: &mut Fun,
+    ) -> Option<String> {
+        let answer = result.and_then(|r| self.rep(r));
+        match (vals, args) {
+            ([a, b], [x, y]) => {
+                let (ka, kb) = (Self::big_op(self.rep(*x))?, Self::big_op(self.rep(*y))?);
+                if !big2(p, ka, kb) || (!compares(p) && answer != Some(Rep::Ref)) {
+                    return None;
+                }
+                Some(self.big2(p, a, ka, b, kb, env, f))
+            }
+            ([a], [x]) => {
+                let ka = Self::big_op(self.rep(*x))?;
+                let wanted = match (p, ka) {
+                    (Prim::ToInt, Big::Big) => Rep::Int,
+                    (Prim::ToBig, Big::Int) | (Prim::Neg, Big::Big) => Rep::Ref,
+                    _ => return None,
+                };
+                if answer != Some(wanted) {
+                    return None;
+                }
+                Some(self.big1(p, a, ka, env, f))
+            }
+            _ => None,
+        }
+    }
+
+    /// `p` of `a` and `b`, at least one of them a `BigInt` and the other a
+    /// `BigInt` or an `Int` ([`big2`] says which `p`).
+    ///
+    /// A `BigInt` in `-2^61..2^61` is the word `n << 2 | 3` (see
+    /// `silo/src/heap.rs`). When every `BigInt` operand is one, the numbers
+    /// are worked out here, in 64 bits, with a check that the answer has not
+    /// left that range -- an overflow of 64 bits, or an answer that is not
+    /// small -- and made a word again; anything else is the runtime's, which
+    /// answers a word too when the answer is small. So the answer is exactly
+    /// the runtime's, and never wraps.
+    #[allow(clippy::too_many_arguments)]
+    fn big2(
+        &mut self,
+        p: Prim,
+        a: &str,
+        ka: Big,
+        b: &str,
+        kb: Big,
+        env: &HashMap<Name, V>,
+        f: &mut Fun,
+    ) -> String {
+        let small = |f: &mut Fun, x: &str| {
+            let (m, c) = (f.t(), f.t());
+            f.i(format!("{m} = and i64 {x}, 3"));
+            f.i(format!("{c} = icmp eq i64 {m}, 3"));
+            c
+        };
+        let cond = match (ka, kb) {
+            (Big::Big, Big::Big) => {
+                let both = f.t();
+                f.i(format!("{both} = and i64 {a}, {b}"));
+                small(f, &both)
+            }
+            (Big::Big, _) => small(f, a),
+            _ => small(f, b),
+        };
+        let (fast, slow, done) = (f.b(), f.b(), f.b());
+        f.i(format!(
+            "br i1 {cond}, label %{fast}, label %{slow}, !prof !2"
+        ));
+        f.label(&fast);
+        let number = |f: &mut Fun, x: &str, k: Big| match k {
+            Big::Int => x.to_string(),
+            Big::Big => {
+                let v = f.t();
+                f.i(format!("{v} = ashr i64 {x}, 2"));
+                v
+            }
+        };
+        let (x, y) = (number(f, a, ka), number(f, b, kb));
+        let mut quick_from = Vec::new();
+        let quick = if compares(p) {
+            let pred = match p {
+                Prim::Eq => "eq",
+                Prim::Ne => "ne",
+                Prim::Lt => "slt",
+                Prim::Gt => "sgt",
+                Prim::Le => "sle",
+                _ => "sge",
+            };
+            let (c, z) = (f.t(), f.t());
+            f.i(format!("{c} = icmp {pred} i64 {x}, {y}"));
+            f.i(format!("{z} = zext i1 {c} to i64"));
+            quick_from.push(f.cur.clone());
+            f.i(format!("br label %{done}"));
+            z
+        } else {
+            let r = match p {
+                Prim::Add | Prim::Sub | Prim::Mul => {
+                    let op = match p {
+                        Prim::Add => "sadd",
+                        Prim::Sub => "ssub",
+                        _ => "smul",
+                    };
+                    let (pair, r, o) = (f.t(), f.t(), f.t());
+                    f.i(format!(
+                        "{pair} = call {{ i64, i1 }} @llvm.{op}.with.overflow.i64(i64 {x}, i64 {y})"
+                    ));
+                    f.i(format!("{r} = extractvalue {{ i64, i1 }} {pair}, 0"));
+                    f.i(format!("{o} = extractvalue {{ i64, i1 }} {pair}, 1"));
+                    let go = f.b();
+                    f.i(format!("br i1 {o}, label %{slow}, label %{go}, !prof !1"));
+                    f.label(&go);
+                    r
+                }
+                // Division and remainder truncate, as `num_bigint`'s do and
+                // as `sdiv` and `srem` do. By zero is the runtime's, which
+                // says so; and `MIN / -1`, which only an `Int` dividend can
+                // be, is too.
+                _ => {
+                    let z = f.t();
+                    let mut bad = f.t();
+                    f.i(format!("{bad} = icmp eq i64 {y}, 0"));
+                    if ka == Big::Int {
+                        let (m, either) = (f.t(), f.t());
+                        f.i(format!("{m} = icmp eq i64 {y}, -1"));
+                        f.i(format!("{either} = or i1 {bad}, {m}"));
+                        bad = either;
+                    }
+                    let go = f.b();
+                    f.i(format!("br i1 {bad}, label %{slow}, label %{go}, !prof !1"));
+                    f.label(&go);
+                    let ins = if p == Prim::Div { "sdiv" } else { "srem" };
+                    f.i(format!("{z} = {ins} i64 {x}, {y}"));
+                    z
+                }
+            };
+            self.retag(f, &r, &slow, &done, &mut quick_from)
+        };
+        f.label(&slow);
+        let (da, db) = (ka.desc(), kb.desc());
+        let r = if matches!(p, Prim::Eq | Prim::Ne) {
+            let e = f.t();
+            f.i(format!(
+                "{e} = call i64 @silo_equal(i64 {a}, i64 {da}, i64 {b}, i64 {db})"
+            ));
+            if p == Prim::Ne {
+                let n = f.t();
+                f.i(format!("{n} = xor i64 {e}, 1"));
+                n
+            } else {
+                e
+            }
+        } else {
+            self.generic(
+                p,
+                &[],
+                &[],
+                &[(a.to_string(), D::Known(da)), (b.to_string(), D::Known(db))],
+                env,
+                f,
+            )
+        };
+        let from_slow = f.cur.clone();
+        f.i(format!("br label %{done}"));
+        f.label(&done);
+        let out = f.t();
+        let mut arms: Vec<String> = quick_from
+            .iter()
+            .map(|b| format!("[ {quick}, %{b} ]"))
+            .collect();
+        arms.push(format!("[ {r}, %{from_slow} ]"));
+        f.i(format!("{out} = phi i64 {}", arms.join(", ")));
+        out
+    }
+
+    /// `n`, a number worked out in 64 bits, as a small `BigInt`, going on to
+    /// `done` from the block this answers in `from` -- or to `slow` where it
+    /// is not small.
+    fn retag(
+        &self,
+        f: &mut Fun,
+        n: &str,
+        slow: &str,
+        done: &str,
+        from: &mut Vec<String>,
+    ) -> String {
+        // In -2^61..2^61 just when n + 2^61, unsigned, is below 2^62.
+        let (s, fits) = (f.t(), f.t());
+        f.i(format!("{s} = add i64 {n}, 2305843009213693952"));
+        f.i(format!("{fits} = icmp ult i64 {s}, 4611686018427387904"));
+        let ok = f.b();
+        f.i(format!(
+            "br i1 {fits}, label %{ok}, label %{slow}, !prof !2"
+        ));
+        f.label(&ok);
+        let (sh, w) = (f.t(), f.t());
+        f.i(format!("{sh} = shl i64 {n}, 2"));
+        f.i(format!("{w} = or i64 {sh}, 3"));
+        from.push(f.cur.clone());
+        f.i(format!("br label %{done}"));
+        w
+    }
+
+    /// `toInt` or `neg` of a `BigInt`, where it is small, or `toBig` of an
+    /// `Int`, where that is: see [`Module::big2`].
+    fn big1(&mut self, p: Prim, a: &str, ka: Big, env: &HashMap<Name, V>, f: &mut Fun) -> String {
+        let (fast, slow, done) = (f.b(), f.b(), f.b());
+        if ka == Big::Big {
+            let (m, c) = (f.t(), f.t());
+            f.i(format!("{m} = and i64 {a}, 3"));
+            f.i(format!("{c} = icmp eq i64 {m}, 3"));
+            f.i(format!("br i1 {c}, label %{fast}, label %{slow}, !prof !2"));
+        } else {
+            f.i(format!("br label %{fast}"));
+        }
+        f.label(&fast);
+        let x = match ka {
+            Big::Int => a.to_string(),
+            Big::Big => {
+                let v = f.t();
+                f.i(format!("{v} = ashr i64 {a}, 2"));
+                v
+            }
+        };
+        let mut from = Vec::new();
+        let quick = match p {
+            Prim::ToInt => {
+                from.push(f.cur.clone());
+                f.i(format!("br label %{done}"));
+                x
+            }
+            Prim::ToBig => self.retag(f, &x, &slow, &done, &mut from),
+            _ => {
+                // `neg`, of a small one: no overflow of 64 bits, but
+                // `-(-2^61)` is not small, which the check covers.
+                let r = f.t();
+                f.i(format!("{r} = sub i64 0, {x}"));
+                self.retag(f, &r, &slow, &done, &mut from)
+            }
+        };
+        f.label(&slow);
+        let r = self.generic(p, &[], &[], &[(a.to_string(), D::Known(ka.desc()))], env, f);
+        let from_slow = f.cur.clone();
+        f.i(format!("br label %{done}"));
+        f.label(&done);
+        let out = f.t();
+        let mut arms: Vec<String> = from.iter().map(|b| format!("[ {quick}, %{b} ]")).collect();
+        arms.push(format!("[ {r}, %{from_slow} ]"));
+        f.i(format!("{out} = phi i64 {}", arms.join(", ")));
+        out
+    }
+
     fn inline_prim(
         &mut self,
         p: Prim,
@@ -2148,6 +2464,9 @@ impl<'p> Module<'p> {
             f.i(format!("{x} = lshr i64 {w}, 32"));
             x
         };
+        if let Some(r) = self.big_prim(p, args, vals, result, env, f) {
+            return Some(r);
+        }
         match (p, vals) {
             (ArrayLen | StArrayLen, [a]) => {
                 let (w0, _) = word(f, a, "0".into());
@@ -2934,6 +3253,9 @@ fn declarations(body: &str, arity: &HashMap<&str, usize>, cc: &str) -> String {
 
 /// What the emitted code calls in the runtime, `silo/src/lib.rs`.
 const RUNTIME: &str = "\
+declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)
+declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)
+declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)
 declare i64 @silo_acquire(i64, i64)
 declare void @silo_export_enter(ptr, i64)
 declare i32 @silo_export_run(ptr, ptr)
@@ -2982,6 +3304,39 @@ declare i64 @silo_array(i64, ptr, ptr)
 /// Is `p`, whose left operand is represented as `rep`, done inline rather
 /// than by the runtime? Arithmetic on `Int`s and `Float`s, and comparing
 /// words the machine can compare directly.
+/// How an operand takes part in `BigInt` arithmetic: see [`Module::big2`].
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Big {
+    /// A `BigInt`: a small one's word, or a block.
+    Big,
+    /// An `Int` beside one.
+    Int,
+}
+
+impl Big {
+    fn desc(self) -> i64 {
+        match self {
+            Big::Big => desc::REF,
+            Big::Int => desc::INT,
+        }
+    }
+}
+
+/// Is `p` a comparison, answering a `bool`?
+fn compares(p: Prim) -> bool {
+    matches!(
+        p,
+        Prim::Eq | Prim::Ne | Prim::Lt | Prim::Gt | Prim::Le | Prim::Ge
+    )
+}
+
+/// The primitives of two operands done inline on small `BigInt`s: at least
+/// one operand a `BigInt` and the other a `BigInt` or an `Int`.
+fn big2(p: Prim, a: Big, b: Big) -> bool {
+    use Prim::*;
+    (a == Big::Big || b == Big::Big) && (matches!(p, Add | Sub | Mul | Div | Mod) || compares(p))
+}
+
 fn inline2(p: Prim, rep: Option<Rep>) -> bool {
     use Prim::*;
     match rep {
@@ -3885,7 +4240,7 @@ entry:
   %odd = icmp ne i64 %low, 0
   br i1 %odd, label %imm, label %blk
 imm:
-  %m1 = lshr i64 %obj, 1
+  %m1 = lshr i64 %obj, 2
   br label %go
 blk:
   %p = inttoptr i64 %obj to ptr
@@ -3907,7 +4262,7 @@ entry:
   %odd = icmp ne i64 %low, 0
   br i1 %odd, label %imm, label %blk
 imm:
-  %m1 = lshr i64 %obj, 1
+  %m1 = lshr i64 %obj, 2
   br label %go
 blk:
   %p = inttoptr i64 %obj to ptr
