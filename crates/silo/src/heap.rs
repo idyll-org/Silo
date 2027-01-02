@@ -596,6 +596,63 @@ pub fn is_block(v: Word) -> bool {
     v != 0 && v & 1 == 0
 }
 
+// --- words that are not blocks ----------------------------------------------
+//
+// An odd word is an object with no block, and its second bit says which kind:
+//
+// - `x << 2 | 1`: a nullary constructor (`x` its tag) or a closure that
+//   captures nothing (`x` its method table);
+// - `n << 2 | 3`: a `BigInt` small enough to be a word, `n` in
+//   `SMALL_MIN..=SMALL_MAX`. One that fits is never a block: each number has
+//   the one representation, so equal numbers are equal words.
+//
+// So code that reads a word without knowing its type -- `show`, `hash`, `==`
+// -- can tell a small number from a constructor.
+
+/// A nullary constructor's, or a capture-less closure's, word.
+#[inline]
+pub const fn imm(x: u64) -> Word {
+    (x << 2) | 1
+}
+
+/// Is `v` a nullary constructor or a capture-less closure?
+#[inline]
+pub const fn is_imm(v: Word) -> bool {
+    v & 3 == 1
+}
+
+/// The tag or method table of an [`is_imm`] word.
+#[inline]
+pub const fn imm_of(v: Word) -> u64 {
+    v >> 2
+}
+
+/// The least and greatest `BigInt` that is a word.
+pub const SMALL_MIN: i64 = -(1 << 61);
+pub const SMALL_MAX: i64 = (1 << 61) - 1;
+
+/// Is `v` a small `BigInt`?
+#[inline]
+pub const fn is_small(v: Word) -> bool {
+    v & 3 == 3
+}
+
+/// The number a small `BigInt` is.
+#[inline]
+pub const fn small_of(v: Word) -> i64 {
+    (v as i64) >> 2
+}
+
+/// `n` as a small `BigInt`, if it is one.
+#[inline]
+pub const fn small(n: i64) -> Option<Word> {
+    if n >= SMALL_MIN && n <= SMALL_MAX {
+        Some(((n << 2) | 3) as Word)
+    } else {
+        None
+    }
+}
+
 #[inline]
 fn ptr(v: Word) -> *mut Word {
     v as *mut Word
@@ -1608,7 +1665,7 @@ pub fn live() -> isize {
 pub fn build(kind: u64, meta: u32, fields: &[Word], descs: &[i64]) -> Word {
     let n = fields.len();
     if n == 0 {
-        return (u64::from(meta) << 1) | 1;
+        return imm(u64::from(meta));
     }
     let dw = n.div_ceil(16);
     let v = acquire(2 + dw + n);

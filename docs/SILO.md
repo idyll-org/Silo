@@ -53,7 +53,8 @@ Cut ──cut::lower──▶ AxCut ──linearize──▶ linear AxCut ──
   scheduler. It does not depend on Glade.
 
 Primitives reach the runtime by one of three roads, and which one decides
-what a loop costs. **Inline**: arithmetic and comparison, the length of an
+what a loop costs. **Inline**: arithmetic and comparison -- of `BigInt`s too, while they
+are small -- the length of an
 array or a string, indexing an array, and reading or writing a `Ref` are
 emitted as instructions, with the bounds check where one is needed
 (`emit::inline_prim`). **An entry of its own**: `hash`, `==`, `stringIndexOf`,
@@ -87,11 +88,27 @@ its generic code, its descriptors and the runtime's primitives all assume one
 | word          | is                                                                                                                        |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | `0`           | nothing: a continuation that returns natively (see [Frames](#frames-are-the-native-stack))                                |
-| odd           | an object with no block: `tag << 1 \| 1` for a nullary constructor, `table << 1 \| 1` for a closure that captures nothing |
+| `x << 2 \| 1`  | an object with no block: `tag << 2 \| 1` for a nullary constructor, `table << 2 \| 1` for a closure that captures nothing |
+| `n << 2 \| 3`  | a `BigInt` small enough to be a word: `n` in `-2^61..2^61`                                                                 |
 | even, not `0` | the address of a block                                                                                                    |
 
 Counting skips `0` and odd words, as the paper's `share` and `erase` skip a
 null block.
+
+**Small `BigInt`s.** A `BigInt` that fits is never a block, so each number
+has the one form (`value::new_bigint`) and making one allocates nothing. The
+second bit tells it from a constructor wherever a word is read without its
+type -- `show`, `hash`, `==` -- and everything that reads a `BigInt` takes
+either form. Arithmetic (`add`, `sub`, `mul`, `div`, `mod`, `neg`), the
+comparisons, `toInt` and `toBig` on `BigInt`s -- or an `Int` beside one --
+are emitted inline (`emit::big2`, `emit::big1`): when every `BigInt` operand
+is small, the numbers are worked out in 64 bits, with LLVM's overflow
+intrinsics and a check that the answer is small, and tagged again; anything
+else -- a block, an overflow, an answer too big, a division by zero -- goes
+to the runtime, which answers a small one's word when the answer fits. So
+nothing wraps, and the answer is always the runtime's. Naive `fib 32` on
+`BigInt`s took 2.0s with every one a block, and takes 25ms, against 20ms on
+`Int`s.
 
 ## Blocks
 

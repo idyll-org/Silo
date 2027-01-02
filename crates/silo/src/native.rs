@@ -298,7 +298,9 @@ fn vector_arg(v: Val, what: &str) -> Vec<Val> {
 
 fn maybe(v: Val, what: &str) -> Option<Val> {
     if let Val::Ref(w) = v {
-        if w & 1 == 1 && show::role_of(&show::ctor_name((w >> 1) as usize)) == Some(Role::None) {
+        if heap::is_imm(w)
+            && show::role_of(&show::ctor_name(heap::imm_of(w) as usize)) == Some(Role::None)
+        {
             return None;
         }
         if heap::is_block(w)
