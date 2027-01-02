@@ -937,6 +937,80 @@ Counting needs clang's profile runtime (`libclang_rt.profile`, in
 the Android NDK carry it) and `llvm-profdata`. A program writes its counts
 when it exits, so a run that is killed or aborts leaves none.
 
+## Porting a module to C
+
+The runtime is to be rewritten, a module at a time, in Idyll's low-level
+fragment (`Std.Low`, extracted to C: Idyll's `docs/LOW.md`). A module moves
+behind a **seam**: a C interface inside the runtime, which the rest of it
+calls, defined in Rust until the C that replaces it is ready, and checked to
+mean the same thing in both languages. The seam is `crates/silo/src/seam.rs`
+and `crates/silo/src/seam/`.
+
+**What C may touch.** A green thread's context and its heap are mostly Rust
+types -- `Vec`s, tables, `Arc`s, coroutine stacks -- which C cannot see. What
+C may read and write is split off at their head, laid out as C would:
+
+- a context (`ctx::Ctx`, `#[repr(C)]`) begins with `spill_at` (byte 0),
+  `shadow` (8) and its heap (16);
+- a heap (`heap::Heap`) begins with its **core** (`heap::HeapCore`):
+  `budget` (i64, byte 0 of it), `live` (isize, 8), `acquired` (u64, 16),
+  `fast_free` (u64, 24) and `clean` (128 pointers, 32), 1056 bytes in all.
+  These are what emitted code's allocation fast path reads at a context's
+  bytes 16, 24, 32, 40 and 48 (`heap::FAST_PATH`). Everything after the core
+  is the heap's **tail**, Rust's alone, with no layout anyone may assume.
+
+`src/seam/silo_core.h` declares the two to C (`silo_ctx_head`,
+`silo_heap_core`) with the block header's constants -- kinds, the uniform and
+in-region bits, the region floor, a reference's descriptor. It is written by
+hand, and every number in it is a `#define SILO_... N`: `build.rs` reads them
+into Rust, where `crate::seam` asserts Rust's offsets, sizes and constants
+equal them at every build, and the header's `_Static_assert`s hold its
+structs to the same numbers wherever a C compiler reads it
+(`crates/silo-cli/tests/seam.rs` has clang read it in every test run). A
+change on one side the other has not made does not build.
+
+**The functions.** The first to be ported are the block header's accessors
+and the count's fast path, each `extern "C"`, named `silo_core_*`:
+`is_block`, `len`, `kind`, `meta`, `first_field`, `field_desc`, `array_room`,
+`share` and `erase`. `heap`'s functions of those names are these, so every
+caller in the runtime goes through the seam. Their rare sides -- a share
+past the region floor, the last reference erased, an erase inside a region,
+a cycle candidate -- call back into Rust (`silo_core_shared_past_floor`,
+`silo_core_died`, `silo_core_erased_in_region`, `silo_candidate`), and the C
+reads `silo_cycles`, which the emitted module defines. One list of
+signatures, in `seam.rs`, makes both the Rust definitions and the
+declarations C is held to.
+
+By default the functions are defined in Rust and the release build's
+link-time optimization inlines every call, so the seam costs nothing: a
+release `libsilo.a` has no call left to a `silo_core_` function, only their
+exported copies. With **`--features c-header-core`** they are not defined in
+Rust: `build.rs` compiles `src/seam/silo_core.c` with the system's C compiler
+(the `cc` crate; C11, every warning an error, no strict aliasing, since a
+block's count is the low half of its first word) and the library takes them
+from it, called across the language boundary, with no inlining. That file is
+a **hand-written reference implementation**, to be replaced by the C
+extracted from Idyll:
+
+```sh
+cargo build --release -p silo --lib --features c-header-core
+cargo test --workspace   # the corpus, on the C seam
+```
+
+The emitted code's own share, erase and allocation (`@mw.*`) are not behind
+the seam: they are LLVM IR, inlined into the program, and rely on the layout
+above, not on these functions. Nor are the runtime's erases with a heap in
+hand -- the pending work, the collector's `let_go` -- which go with the
+allocator, the next to be ported.
+
+**To port the next module**: give what it shares with the rest a `#[repr(C)]`
+head and its numbers in the header; list its functions in the `seam!` block
+and declare them in the header; write their C; and hold both to the corpus,
+with and without the feature, and to `SILO_LEAKS`, whose counts must not
+change. The fingerprint (`fingerprint.rs`) hashes `.c` and `.h` files under
+`src/` as well as `.rs`, so a program links only with a runtime built from the
+C its compiler was built beside.
+
 ## Testing
 
 - **Idyll's Cut corpus** (`crates/silo-cli/tests/corpus.rs`): every program
@@ -944,6 +1018,10 @@ when it exits, so a run that is killed or aborts leaves none.
   answer what the reference interpreter gave. Glade is held to the same.
 - **Profile-guided builds** (`crates/silo-cli/tests/pgo.rs`): a trained profile
   guides a build of the same program, which answers as it did.
+- **The C seam** (`crates/silo-cli/tests/seam.rs`): clang reads
+  `silo_core.h` and the reference `silo_core.c`; and the whole suite runs on a
+  runtime built with `--features c-header-core` as it does on the default one
+  (see "Porting a module to C").
 
 `SILO_LEAKS` counts live blocks, for looking by hand: a program without `Ref`s,
 mutable arrays or `TVar`s ends with none. It also says how many blocks were

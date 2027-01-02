@@ -3,10 +3,12 @@
 // which must answer alike for the same trees -- the code `silo-llvm` emits
 // names the symbol the `silo` library exports.
 //
-// FNV-1a over every `.rs` file's path, relative to its root, and contents, in
-// sorted order: stable across toolchains, unlike `DefaultHasher`.
+// FNV-1a over every source file's path, relative to its root, and contents, in
+// sorted order: stable across toolchains, unlike `DefaultHasher`. A source
+// file is Rust or C (`.rs`, `.c`, `.h`): the runtime's C is part of its ABI
+// as much as its Rust (`crates/silo/src/seam/`).
 
-/// The fingerprint of the `.rs` files under `roots`, as sixteen hex digits,
+/// The fingerprint of the source files under `roots`, as sixteen hex digits,
 /// telling `cargo` to build again when any of them changes.
 fn fingerprint(roots: &[std::path::PathBuf]) -> String {
     use std::hash::Hasher;
@@ -43,7 +45,10 @@ fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         let path = entry.path();
         if path.is_dir() {
             walk(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rs") {
+        } else if path
+            .extension()
+            .is_some_and(|e| e == "rs" || e == "c" || e == "h")
+        {
             out.push(path);
         }
     }
