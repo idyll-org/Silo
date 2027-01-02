@@ -173,25 +173,33 @@ fn worth_keeping(v: Word) -> bool {
 /// is nothing in there for this to subtract. Walking in would be a pause the
 /// size of the region for no possible result, which is exactly what
 /// `Std.Compact` promises does not happen.
+///
+/// Nor can a block inside a region, which a program holds once it has read a
+/// value out of one: for the same reasons, and because its count going down
+/// has to be told to its region. Walked into, and its count taken down by the
+/// mark pass like any other, a garbage cycle that held one never told it, and
+/// the region outlived the program.
 pub(crate) fn may_cycle(v: Word) -> bool {
-    !matches!(
-        heap::kind(v),
-        heap::STRING
-            | heap::BIGINT
-            | heap::CHANNEL
-            | heap::TASK
-            | heap::TVAR
-            | heap::ONCE
-            | heap::COMPACT
-    )
+    !heap::in_region(v)
+        && !matches!(
+            heap::kind(v),
+            heap::STRING
+                | heap::BIGINT
+                | heap::CHANNEL
+                | heap::TASK
+                | heap::TVAR
+                | heap::ONCE
+                | heap::COMPACT
+        )
 }
 
 /// What `v` points at that could be part of a cycle with it: its fields that
 /// are references to blocks, less the leaves -- a string, a big integer, a
-/// compact -- which point at nothing a cycle could run through. The passes
-/// never colour a leaf or touch its count, so a column of ten thousand names
-/// costs a walk a look at each and no more; and [`collect_white`] lets go of
-/// the leaves a garbage cycle held, which it would otherwise not see.
+/// compact, a block inside a region -- which point at nothing a cycle could
+/// run through. The passes never colour a leaf or touch its count, so a column
+/// of ten thousand names costs a walk a look at each and no more; and
+/// [`release_leaves`] lets go of the leaves a garbage cycle held, which the
+/// passes would otherwise not see.
 fn children(v: Word, out: &mut Vec<Word>) {
     out.clear();
     // An array of numbers -- a table of a program's -- points at nothing,
@@ -243,14 +251,22 @@ fn cost(v: Word) -> usize {
 }
 
 /// The count, as the algorithm wants it: how many references there are, where
-/// the header holds one fewer. It goes negative while the mark pass has taken
-/// the inside edges away, which is the whole point of the pass.
-fn refs(v: Word) -> i32 {
+/// the header holds one fewer. The header goes negative while the mark pass
+/// has taken the inside edges away, which is the whole point of the pass. It
+/// is negative just when it is past what a count may reach
+/// ([`heap::MOST_REFERENCES`]): a block may have more references than an `i32`
+/// holds, and read as one it was garbage with all of them live.
+fn refs(v: Word) -> i64 {
     // Safety: a live block's count.
-    (unsafe { *(v as *const u32) } as i32) + 1
+    let rc = unsafe { *(v as *const u32) };
+    if rc > heap::MOST_REFERENCES {
+        i64::from(rc as i32) + 1
+    } else {
+        i64::from(rc) + 1
+    }
 }
 
-fn set_refs(v: Word, n: i32) {
+fn set_refs(v: Word, n: i64) {
     // Safety: as `refs`.
     unsafe { *(v as *mut u32) = (n - 1) as u32 }
 }

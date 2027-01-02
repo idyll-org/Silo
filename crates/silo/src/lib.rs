@@ -458,6 +458,10 @@ pub unsafe extern "C" fn silo_run(
                     words / 128
                 );
             }
+            eprintln!(
+                "aot: {} references to blocks in regions miscounted",
+                region::miscounted()
+            );
             // What threads ended without erasing: their heaps went whole, and
             // these with them, still holding whatever they held outside.
             let ended = heap::ended_with();

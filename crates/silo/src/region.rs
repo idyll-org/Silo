@@ -56,8 +56,11 @@
 //!
 //! Sharing a region between threads needs no lock. It is closed and immutable
 //! once a reference to it exists, which [`compact`] establishes before it
-//! hands one out; its own count is atomic; and the counts inside it are read
-//! by nobody for a decision.
+//! hands one out; its own count is atomic; and the counts inside it are only
+//! ever compared with [`heap::REGION_FLOOR`], far below where they are kept.
+//! They are not atomic, so two threads counting at once may lose one, which
+//! may be a share or an erase and so evens out; what must not happen is a
+//! reference counted one way and not the other, every time.
 //!
 //! # What may not go in
 //!
@@ -124,6 +127,21 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 /// How many regions are live: see [`LIVE`].
 pub fn live() -> usize {
     LIVE.load(Ordering::Relaxed)
+}
+
+/// Under the leak check: how far the counts of the blocks in the regions freed
+/// were from the one they were made with ([`heap::STICKY`]), all together.
+/// A region goes when no reference into it is left, so each should be back
+/// where it began. One taken and not counted, or counted and not given up,
+/// is off by one every time it happens, and a count that is off by enough
+/// falls below [`heap::REGION_FLOOR`] and then to zero, and a block of the
+/// region is freed as one of a heap's. In a program of several threads a few
+/// may be lost to two of them counting at once, which evens out.
+static MISCOUNTED: AtomicUsize = AtomicUsize::new(0);
+
+/// See [`MISCOUNTED`].
+pub fn miscounted() -> usize {
+    MISCOUNTED.load(Ordering::Relaxed)
 }
 
 /// Under the leak check: every region made, so that the ones still there at
@@ -406,6 +424,8 @@ unsafe fn released(r: *const Region, n: usize) {
         }
     }
     if heap::tracking() {
+        let off = |v: &Word| (heap::word(*v, 0) as u32).abs_diff(heap::STICKY) as usize;
+        MISCOUNTED.fetch_add(blocks(&inside).iter().map(off).sum(), Ordering::Relaxed);
         // Kept, and marked, for [`used_after_free`] -- its memory too, which a
         // late share writes a count into before it reaches the region.
         region.dead.store(true, Ordering::Relaxed);
@@ -606,14 +626,13 @@ fn copy(inside: &mut Inside, r: *const Region, v: Word, d: i64) -> Result<Word, 
 /// The `Compact` block for a value in `r`, which holds two references to it:
 /// the block's own, given up in [`forget`] when the block dies, and -- when
 /// the value really is inside the region -- the one its field holds, given up
-/// where that field is erased like any other.
+/// where that field is erased like any other. So that one is taken like any
+/// other, by [`heap::share`], which counts it on the value's own block as well
+/// as the region: erasing takes one from both.
 fn compact_block(v: Word, d: i64, r: *const Region) -> Word {
-    // Only a reference can be in a region, and only a descriptor says a word
-    // is one: `42` is an even number, not the address of a block.
-    if d == desc::REF && heap::in_region(v) {
-        // Safety: the caller holds a reference for the block being built.
-        unsafe { retain(r) };
-    }
+    // A word that is no block, or no reference, is in no region, and `share`
+    // passes it over.
+    heap::share(v, d);
     heap::build(heap::COMPACT, 0, &[v, r as Word], &[d, desc::INT])
 }
 

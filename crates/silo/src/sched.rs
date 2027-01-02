@@ -585,9 +585,12 @@ impl Held {
         match self {
             Held::Imm(w, d) => (*w, *d),
             Held::Shared(s) => {
-                // Safety: `s` holds a reference to the region; the caller
-                // gets one of its own, which erasing the value gives up.
-                unsafe { crate::region::retain(s.region) };
+                // `s` holds a reference to the region; the caller gets one of
+                // its own, counted on the value's block as well as on the
+                // region, since erasing the value takes one from both.
+                // Counted on the region alone, the block's count fell by one
+                // at every read, and after 2^30 of them it was freed.
+                heap::share(s.word, s.desc);
                 (s.word, s.desc)
             }
         }

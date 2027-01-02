@@ -766,6 +766,12 @@ reference into it goes. Only a program that makes a region, or a `TVar`, is
 emitted with that test. Past the floor a share the runtime makes, or one such
 a program makes, also checks the count has room for another reference, and
 stops the program rather than let it wrap round to "the only one".
+Every reference a program holds to a block in a region is counted on the block
+and on the region both -- the one a `Compact` holds, and the one a `TVar` read
+gives, among them -- so a block's count stays about where it was made, however
+long the region lives. To the collector of trial deletion a block in a region
+is a leaf: it is in no cycle, and a garbage cycle that held one lets go of it
+as of a string.
 
 **Waiting.** A thread that waits says why in its context and suspends, and
 the worker files it where what it waits for will find it, or puts it straight

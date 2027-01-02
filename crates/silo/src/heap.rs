@@ -1335,8 +1335,8 @@ impl Heap {
 
     /// One reference fewer to the block at `x`, from inside the collector,
     /// which has this heap in hand already: `erase`, without looking the heap
-    /// up again. For a leaf -- a string, a big integer, a compact -- which is
-    /// never a candidate.
+    /// up again. For a leaf -- a string, a big integer, a compact, a block
+    /// inside a region -- which is never a candidate.
     pub(crate) fn let_go(&mut self, x: Word) {
         // Safety: a live block's count.
         let rc = unsafe { &mut *(x as *mut u32) };
