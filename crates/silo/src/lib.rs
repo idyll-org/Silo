@@ -29,6 +29,7 @@ pub mod prims;
 pub mod profile;
 pub mod region;
 pub mod sched;
+pub mod seam;
 pub mod segments;
 pub mod shadow;
 pub mod show;

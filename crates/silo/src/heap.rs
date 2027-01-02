@@ -121,9 +121,11 @@ pub fn shared_past_floor(v: Word) {
 
 /// Is the block at `v`, whose count before an erase was `rc`, inside a
 /// region? The count first, which is loaded already and rules out nearly
-/// every block; then the bit, which is what says.
+/// every block; then the bit, which is what says. What
+/// `crate::seam::silo_core_erase` asks, and what the runtime's own erases
+/// that bypass it -- the pending work, a step at a time -- ask too.
 #[inline(always)]
-fn erased_in_region(v: Word, rc: u32) -> bool {
+pub(crate) fn erased_in_region(v: Word, rc: u32) -> bool {
     rc > REGION_FLOOR && word(v, 1) & IN_REGION != 0
 }
 
@@ -269,15 +271,16 @@ const FLOOR: usize = 4096;
 
 pub type Word = u64;
 
-/// A heap: one per green thread (`crate::ctx`), freed with it.
-///
-/// Laid out as C would, for its first four fields' sake: emitted code takes a
-/// clean block itself, without calling [`acquire`], while [`Heap::budget`]
-/// says it may (`silo_llvm::emit`'s `@mw.acquire`, whose offsets
-/// [`FAST_PATH`] checks).
+/// The part of a heap that code outside Rust reads and writes: emitted code's
+/// allocation fast path (`silo_llvm::emit`'s `@mw.acquire` and `@mw.clean`)
+/// today, and a runtime module ported to C tomorrow (`docs/SILO.md`, "Porting
+/// a module to C"). Plain words and pointers, laid out as C would, and
+/// declared to C as `silo_heap_core` in `src/seam/silo_core.h`, whose numbers
+/// [`crate::seam`] checks against this at every build. Everything else a heap
+/// has -- `Vec`s, tables, `Arc`s -- is Rust's alone, in [`Heap`]'s tail.
 #[repr(C)]
-pub struct Heap {
-    /// How many more blocks emitted code may take straight from [`Heap::clean`]
+pub struct HeapCore {
+    /// How many more blocks emitted code may take straight from [`HeapCore::clean`]
     /// -- adding one to `live` and `acquired` as it does, and nothing else --
     /// before it must call [`acquire`] again: `0` whenever an allocation has
     /// anything else to do. Granted only at the end of [`acquire_in`], by
@@ -287,20 +290,33 @@ pub struct Heap {
     /// would have handed out with nothing more to do than that.
     pub(crate) budget: i64,
     /// Blocks acquired and not yet clean: what a leak check counts.
-    live: isize,
+    pub(crate) live: isize,
     /// Blocks acquired at all: what a block built in one the program already
     /// had -- reuse, see `silo_llvm`'s `linear` -- saves.
-    acquired: u64,
+    pub(crate) acquired: u64,
     /// Whether a block that is clean may go straight back on its list, by
     /// emitted code (`@mw.clean`) or [`Heap::clean_block`]'s first test, when
     /// the budget is not `0`: `1` unless every freed block is to be poisoned
     /// and never handed out again (`SILO_POISON`), which is fixed for
     /// the run. A word, for the emitted code's one load.
-    fast_free: u64,
+    pub(crate) fast_free: u64,
     /// The clean blocks of each size class: the first, whose word 1 is the
     /// next, and so on to a null. A list through the blocks themselves is a
     /// load and a store to take one or give one back, and never grows.
-    clean: [*mut Word; CLASSES],
+    pub(crate) clean: [*mut Word; CLASSES],
+}
+
+/// A heap: one per green thread (`crate::ctx`), freed with it.
+///
+/// Laid out as C would, for its [`HeapCore`]'s sake, which comes first:
+/// emitted code takes a clean block itself, without calling [`acquire`],
+/// while [`HeapCore::budget`] says it may (`silo_llvm::emit`'s `@mw.acquire`,
+/// whose offsets [`FAST_PATH`] checks). What follows the core is the tail,
+/// which only Rust touches, and whose layout nothing outside Rust may assume.
+#[repr(C)]
+pub struct Heap {
+    /// What C and emitted code may read and write.
+    pub core: HeapCore,
     /// Blocks whose last reference was erased, and how far into their fields
     /// erasing has got. Pushed to only by [`Heap::defer`].
     pub(crate) pending: Vec<(*mut Word, usize)>,
@@ -367,11 +383,13 @@ pub struct Heap {
 impl Heap {
     pub fn new() -> Heap {
         Heap {
-            budget: 0,
-            live: 0,
-            acquired: 0,
-            fast_free: u64::from(!(poisoning() && !poison_collector_only())),
-            clean: [std::ptr::null_mut(); CLASSES],
+            core: HeapCore {
+                budget: 0,
+                live: 0,
+                acquired: 0,
+                fast_free: u64::from(!(poisoning() && !poison_collector_only())),
+                clean: [std::ptr::null_mut(); CLASSES],
+            },
             pending: Vec::new(),
             chunk: std::ptr::null_mut(),
             left: 0,
@@ -399,7 +417,7 @@ impl Heap {
 impl Heap {
     /// Blocks acquired and not yet clean.
     pub(crate) fn live_blocks(&self) -> usize {
-        self.live.max(0) as usize
+        self.core.live.max(0) as usize
     }
 }
 
@@ -590,10 +608,17 @@ fn with_in<T>(c: *mut crate::ctx::Ctx, f: impl FnOnce(&mut Heap) -> T) -> T {
     f(unsafe { &mut (*c).heap })
 }
 
+// --- through the seam ---------------------------------------------------------
+//
+// What reads a block's header, and what shares and erases, is
+// `crate::seam`'s: a C interface, defined in Rust or -- under `c-header-core`
+// -- in C. These are how the rest of the runtime calls it.
+
 /// Is `v` the address of a block?
 #[inline]
 pub fn is_block(v: Word) -> bool {
-    v != 0 && v & 1 == 0
+    // Safety: asks nothing of the word.
+    unsafe { crate::seam::silo_core_is_block(v) }
 }
 
 // --- words that are not blocks ----------------------------------------------
@@ -671,16 +696,21 @@ pub fn set_word(v: Word, i: usize, w: Word) {
     unsafe { *ptr(v).add(i) = w }
 }
 
+// Safety, for each below: callers ask of live blocks.
+
+#[inline]
 pub fn len(v: Word) -> usize {
-    (word(v, 0) >> 32) as usize
+    unsafe { crate::seam::silo_core_len(v) }
 }
 
+#[inline]
 pub fn kind(v: Word) -> u64 {
-    word(v, 1) & 0xFF
+    unsafe { crate::seam::silo_core_kind(v) }
 }
 
+#[inline]
 pub fn meta(v: Word) -> u32 {
-    (word(v, 1) >> 32) as u32
+    unsafe { crate::seam::silo_core_meta(v) }
 }
 
 fn uniform(v: Word) -> bool {
@@ -688,12 +718,9 @@ fn uniform(v: Word) -> bool {
 }
 
 /// Where the fields start.
+#[inline]
 pub fn first_field(v: Word) -> usize {
-    if uniform(v) {
-        2
-    } else {
-        2 + len(v).div_ceil(16)
-    }
+    unsafe { crate::seam::silo_core_first_field(v) }
 }
 
 /// Words the block takes.
@@ -715,22 +742,16 @@ pub fn size(v: Word) -> usize {
 /// makes `arrayPush` constant time on an array nobody else holds -- the element
 /// goes into the room while there is some (`silo_array_push`), and only
 /// crossing to the next size copies.
+#[inline]
 pub fn array_room(n: usize) -> usize {
-    if n <= 8 {
-        return n;
-    }
-    let p = n.next_power_of_two();
-    let q = p / 4 * 3;
-    if q >= n { q } else { p }
+    // Safety: asks nothing of memory.
+    unsafe { crate::seam::silo_core_array_room(n) }
 }
 
 /// Field `i`'s descriptor.
+#[inline]
 pub fn field_desc(v: Word, i: usize) -> i64 {
-    if uniform(v) {
-        ((word(v, 1) >> DESC_SHIFT) & 15) as i64
-    } else {
-        ((word(v, 2 + i / 16) >> (4 * (i % 16))) & 15) as i64
-    }
+    unsafe { crate::seam::silo_core_field_desc(v, i) }
 }
 
 pub fn field(v: Word, i: usize) -> Word {
@@ -768,46 +789,29 @@ pub fn share_n(v: Word, d: i64, n: usize) {
     }
 }
 
-/// One reference more to `v`, described by `d`.
+/// One reference more to `v`, described by `d`. A count past
+/// [`REGION_FLOOR`] is [`shared_past_floor`]'s.
 #[inline]
 pub fn share(v: Word, d: i64) {
-    if d == cut_rt::desc::REF && is_block(v) {
-        // Safety: a live block's count.
-        let rc = unsafe { &mut *(v as *mut u32) };
-        *rc += 1;
-        if *rc > REGION_FLOOR {
-            shared_past_floor(v);
-        }
-    }
+    // Safety: a word described as a reference is nothing or a live block.
+    unsafe { crate::seam::silo_core_share(v, d) }
 }
 
-/// One reference fewer.
+/// One reference fewer: the last is [`died`]'s; one into a region is the
+/// region's (`crate::region::erased`) -- the count first, which is loaded
+/// already and rules out nearly every block, then the bit, which is what
+/// says -- and any other, under trial deletion, a candidate's.
 #[inline]
 pub fn erase(v: Word, d: i64) {
-    if d == cut_rt::desc::REF && is_block(v) {
-        // Safety: a live block's count.
-        let rc = unsafe { &mut *(v as *mut u32) };
-        if *rc == 0 {
-            died(v);
-        } else {
-            let region = erased_in_region(v, *rc);
-            *rc -= 1;
-            if region {
-                // Safety: its own bit says it is in a region. The region
-                // cannot go under us: this is one of its own references.
-                unsafe { crate::region::erased(v) };
-            } else if crate::cycles::trial() {
-                crate::cycles::silo_candidate(v);
-            }
-        }
-    }
+    // Safety: as `share`.
+    unsafe { crate::seam::silo_core_erase(v, d) }
 }
 
 /// The last reference to `v` is gone: its fields are erased and its memory
 /// comes back. A block waiting in the candidate buffer is only marked, since
 /// the collector still has a pointer to it -- see [`Heap::free_dead`].
 #[inline]
-fn died(v: Word) {
+pub(crate) fn died(v: Word) {
     died_in(crate::ctx::get(), v);
 }
 
@@ -827,7 +831,7 @@ pub fn died_in(c: *mut crate::ctx::Ctx, v: Word) {
     // A step's worth of its fields erased now rather than at some later
     // allocation: the same bounded work, but nothing is left pending -- and
     // so nothing stops the allocations after it from taking the fast path
-    // (`Heap::budget`) -- unless the block is bigger than a step, or held a
+    // (`HeapCore::budget`) -- unless the block is bigger than a step, or held a
     // block that is not a leaf and has gone with it.
     with_in(c, |h| h.erase_from(ptr(v), 0));
 }
@@ -861,13 +865,13 @@ pub fn acquire_in(c: *mut crate::ctx::Ctx, words: usize) -> Word {
     with_in(c, |h| {
         // What emitted code does itself (`@mw.acquire`), for the runtime's
         // own blocks: the budget says there is nothing else to do.
-        if h.budget > 0 && words < CLASSES && !h.clean[words].is_null() {
-            let p = h.clean[words];
+        if h.core.budget > 0 && words < CLASSES && !h.core.clean[words].is_null() {
+            let p = h.core.clean[words];
             // Safety: a clean block, whose word 1 is the next.
-            h.clean[words] = unsafe { *p.add(1) } as *mut Word;
-            h.budget -= 1;
-            h.live += 1;
-            h.acquired += 1;
+            h.core.clean[words] = unsafe { *p.add(1) } as *mut Word;
+            h.core.budget -= 1;
+            h.core.live += 1;
+            h.core.acquired += 1;
             return p as Word;
         }
         // Everything below -- erasing, a collection, a trace's poll -- runs
@@ -883,12 +887,12 @@ pub fn acquire_in(c: *mut crate::ctx::Ctx, words: usize) -> Word {
             h.step();
         }
         let want = words < CLASSES;
-        while want && h.clean[words].is_null() && !h.pending.is_empty() {
+        while want && h.core.clean[words].is_null() && !h.pending.is_empty() {
             h.step();
         }
         // A program that cannot make a cycle never sets this, so what it pays
         // for the collector is this compare and nothing else.
-        if h.live as usize >= h.run_at {
+        if h.core.live as usize >= h.run_at {
             h.draining = true;
             if h.oversized_due() {
                 crate::cycles::collect_oversized(h);
@@ -896,8 +900,8 @@ pub fn acquire_in(c: *mut crate::ctx::Ctx, words: usize) -> Word {
                 crate::cycles::collect(h);
             }
         }
-        h.live += 1;
-        h.acquired += 1;
+        h.core.live += 1;
+        h.core.acquired += 1;
         let p = h.take(words);
         if let Some(b) = &mut h.blocks {
             b.insert(p as usize);
@@ -919,12 +923,12 @@ fn slow_alloc() -> bool {
 /// handed: `silo_llvm::emit`'s `@mw.acquire` writes these same numbers.
 pub const FAST_PATH: [usize; 5] = [16, 24, 32, 40, 48];
 const _: () = {
-    let heap = std::mem::offset_of!(crate::ctx::Ctx, heap);
-    assert!(heap + std::mem::offset_of!(Heap, budget) == FAST_PATH[0]);
-    assert!(heap + std::mem::offset_of!(Heap, live) == FAST_PATH[1]);
-    assert!(heap + std::mem::offset_of!(Heap, acquired) == FAST_PATH[2]);
-    assert!(heap + std::mem::offset_of!(Heap, fast_free) == FAST_PATH[3]);
-    assert!(heap + std::mem::offset_of!(Heap, clean) == FAST_PATH[4]);
+    let core = std::mem::offset_of!(crate::ctx::Ctx, heap) + std::mem::offset_of!(Heap, core);
+    assert!(core + std::mem::offset_of!(HeapCore, budget) == FAST_PATH[0]);
+    assert!(core + std::mem::offset_of!(HeapCore, live) == FAST_PATH[1]);
+    assert!(core + std::mem::offset_of!(HeapCore, acquired) == FAST_PATH[2]);
+    assert!(core + std::mem::offset_of!(HeapCore, fast_free) == FAST_PATH[3]);
+    assert!(core + std::mem::offset_of!(HeapCore, clean) == FAST_PATH[4]);
 };
 
 impl Heap {
@@ -940,7 +944,7 @@ impl Heap {
             && self.blocks.is_none()
             && !crate::memory::on()
             && !slow_alloc();
-        self.budget = if quiet {
+        self.core.budget = if quiet {
             // Until the next cycle collection or trace is due: either asks
             // about `live` reaching a mark at every allocation.
             let live = self.live_blocks();
@@ -957,7 +961,7 @@ impl Heap {
     /// Take the budget back: the next allocation calls in.
     #[inline]
     pub(crate) fn stop(&mut self) {
-        self.budget = 0;
+        self.core.budget = 0;
     }
 
     /// Put a block on the pending list, `from` fields into it: an allocation
@@ -994,10 +998,10 @@ impl Heap {
             h.large.insert(p as usize, words);
             return p as Word;
         }
-        let p = h.clean[words];
+        let p = h.core.clean[words];
         if !p.is_null() {
             // Safety: a clean block, whose word 1 is the next.
-            h.clean[words] = unsafe { *p.add(1) } as *mut Word;
+            h.core.clean[words] = unsafe { *p.add(1) } as *mut Word;
             if h.trace.black {
                 crate::trace::blacken(&h.chunk_meta, &mut h.trace.hint, p as Word);
             }
@@ -1221,7 +1225,7 @@ impl Heap {
         if self.candidates.len() >= self.trigger {
             self.run_at = 0;
         } else if self.run_at == usize::MAX {
-            self.run_at = (2 * self.live.max(0) as usize).max(FLOOR);
+            self.run_at = (2 * self.core.live.max(0) as usize).max(FLOOR);
         }
     }
 
@@ -1240,7 +1244,7 @@ impl Heap {
         } else if self.draining || self.candidates.len() >= self.trigger {
             0
         } else {
-            (2 * self.live.max(0) as usize).max(FLOOR)
+            (2 * self.core.live.max(0) as usize).max(FLOOR)
         };
         self.run_at = want.min(self.oversized_mark);
     }
@@ -1298,13 +1302,13 @@ impl Heap {
         set_word(v, 1, word(v, 1) | DEFERRED);
         self.oversized.push(v);
         if self.oversized_mark == usize::MAX {
-            self.oversized_mark = (2 * self.live.max(0) as usize).max(FLOOR);
+            self.oversized_mark = (2 * self.core.live.max(0) as usize).max(FLOOR);
         }
     }
 
     /// Has the heap grown enough to be worth that pause?
     pub(crate) fn oversized_due(&self) -> bool {
-        self.live as usize >= self.oversized_mark
+        self.core.live as usize >= self.oversized_mark
     }
 
     /// Look at them after all, with no budget: the candidates waiting go back
@@ -1392,18 +1396,18 @@ impl Heap {
         // so a block of a size class, which no cycle can run through, goes
         // straight back on its list.
         // Safety: the block's header, which nothing has written over yet.
-        if self.budget > 0
-            && self.fast_free != 0
+        if self.core.budget > 0
+            && self.core.fast_free != 0
             && words < CLASSES
             && unsafe { *p.add(1) } & MUTABLE == 0
         {
-            self.live -= 1;
+            self.core.live -= 1;
             // Safety: a block of `words` words, which nothing reads any more.
             unsafe {
                 *p = (*p & !(FREE as Word)) | FREE as Word;
-                *p.add(1) = self.clean[words] as Word;
+                *p.add(1) = self.core.clean[words] as Word;
             }
-            self.clean[words] = p;
+            self.core.clean[words] = p;
             return;
         }
         // While a trace marks, nothing freed is handed out again: the marker
@@ -1420,7 +1424,7 @@ impl Heap {
         {
             crate::fail(&format!("the block at {p:p} was freed twice"));
         }
-        self.live -= 1;
+        self.core.live -= 1;
         // Safety: the block's header, which nothing has written over yet.
         if crate::cycles::tracing() && unsafe { *p.add(1) } & MUTABLE != 0 {
             self.mutables = self.mutables.saturating_sub(1);
@@ -1452,9 +1456,9 @@ impl Heap {
         // Safety: a block of `words` words, which nothing reads any more.
         unsafe {
             *p = (*p & !(FREE as Word)) | FREE as Word;
-            *p.add(1) = self.clean[words] as Word;
+            *p.add(1) = self.core.clean[words] as Word;
         }
-        self.clean[words] = p;
+        self.core.clean[words] = p;
     }
 
     /// Erase up to [`STEP`] fields of the block pending longest.
@@ -1644,7 +1648,7 @@ pub fn finish() {
 
 /// Blocks acquired on this thread so far.
 pub fn acquired() -> u64 {
-    with(|h| h.acquired)
+    with(|h| h.core.acquired)
 }
 
 /// Blocks acquired and not yet clean, on this thread -- after everything
@@ -1654,7 +1658,7 @@ pub fn live() -> isize {
         while !h.pending.is_empty() {
             h.step();
         }
-        h.live
+        h.core.live
     })
 }
 

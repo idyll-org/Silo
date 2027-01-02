@@ -25,3 +25,13 @@ num-bigint.workspace = true
 # `src/segments.rs`). Guard pages, and on Windows the thread information block
 # kept in step so stack probes work -- the fiddly part, done.
 corosensei = "0.3"
+
+[features]
+# The seam's functions (`src/seam.rs`) taken from `src/seam/silo_core.c`,
+# compiled by `build.rs`, in place of their Rust definitions: see
+# `docs/SILO.md`, "Porting a module to C".
+c-header-core = ["dep:cc"]
+
+[build-dependencies]
+# Only under `c-header-core`; the version the workspace already has.
+cc = { version = "1.15", optional = true }
