@@ -243,13 +243,9 @@ impl Parcel {
                     let r = heap::field(v, 1) as *const crate::region::Region;
                     // Safety: the parcel holds a reference to it, so it is
                     // alive while these are taken.
-                    unsafe {
-                        crate::region::retain(r);
-                        if heap::field_desc(v, 0) == desc::REF && heap::in_region(heap::field(v, 0))
-                        {
-                            crate::region::retain(r);
-                        }
-                    }
+                    unsafe { crate::region::retain(r) };
+                    // Counted on the value's block too, as erasing it will be.
+                    heap::share(heap::field(v, 0), heap::field_desc(v, 0));
                 }
                 v
             })

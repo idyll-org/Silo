@@ -25,13 +25,15 @@
 //! to be told.
 //!
 //! So it is told, by the same counting every reference already does. A block
-//! inside a region carries [`heap::STICKY`] references more than it has, which
-//! puts its count far above anything an ordinary block reaches; sharing or
-//! erasing one therefore knows, from the count it has already loaded, that it
-//! is touching a region -- see [`heap::REGION_FLOOR`], and
-//! `silo_llvm::emit`'s helpers, which do the same test inline. It then adds
-//! to or takes from the region's own count, and the region is freed when the
-//! last reference into it goes, wherever that happens to be.
+//! inside a region has [`heap::IN_REGION`] set in word 1, and carries
+//! [`heap::STICKY`] references more than it has, which puts its count far
+//! above where an ordinary block's usually is. A share or an erase compares
+//! the count it has already loaded with [`heap::REGION_FLOOR`], and only past
+//! it asks the bit -- the count alone does not say, since an ordinary block
+//! may be shared that often too -- as `silo_llvm::emit`'s helpers do inline.
+//! A block in a region then adds to or takes from the region's own count, and
+//! the region is freed when the last reference into it goes, wherever that
+//! happens to be.
 //!
 //! Each block in a region is laid out behind a word holding the region it
 //! belongs to, so finding the region from a block is one load and no lookup.
@@ -45,17 +47,20 @@
 //! region is ever freed on its own, and the memory goes all at once, which is
 //! what was promised.
 //!
-//! What this costs, said plainly: every program pays the compare that
-//! recognises a region, on the path every share and erase takes, including
-//! every program that never makes a compact. `glade` pays nothing for
+//! What this costs, said plainly: every program pays the compare against the
+//! floor, on the path every share and erase takes, including every program
+//! that never makes a compact; past it, a load of word 1. `glade` pays nothing for
 //! the same thing, because it traces and its region addresses sit above every
 //! heap address. Here the price buys `getCompact` staying O(1) while the
 //! region is still freed the moment the last reference into it goes.
 //!
 //! Sharing a region between threads needs no lock. It is closed and immutable
 //! once a reference to it exists, which [`compact`] establishes before it
-//! hands one out; its own count is atomic; and the counts inside it are read
-//! by nobody for a decision.
+//! hands one out; its own count is atomic; and the counts inside it are only
+//! ever compared with [`heap::REGION_FLOOR`], far below where they are kept.
+//! They are not atomic, so two threads counting at once may lose one, which
+//! may be a share or an erase and so evens out; what must not happen is a
+//! reference counted one way and not the other, every time.
 //!
 //! # What may not go in
 //!
@@ -124,6 +129,21 @@ pub fn live() -> usize {
     LIVE.load(Ordering::Relaxed)
 }
 
+/// Under the leak check: how far the counts of the blocks in the regions freed
+/// were from the one they were made with ([`heap::STICKY`]), all together.
+/// A region goes when no reference into it is left, so each should be back
+/// where it began. One taken and not counted, or counted and not given up,
+/// is off by one every time it happens, and a count that is off by enough
+/// falls below [`heap::REGION_FLOOR`] and then to zero, and a block of the
+/// region is freed as one of a heap's. In a program of several threads a few
+/// may be lost to two of them counting at once, which evens out.
+static MISCOUNTED: AtomicUsize = AtomicUsize::new(0);
+
+/// See [`MISCOUNTED`].
+pub fn miscounted() -> usize {
+    MISCOUNTED.load(Ordering::Relaxed)
+}
+
 /// Under the leak check: every region made, so that the ones still there at
 /// the end can be asked how many references they think they have.
 static MADE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -180,15 +200,15 @@ fn new_region() -> *const Region {
 ///
 /// # Safety
 ///
-/// `v` must be a block inside a region, which its count says (see
-/// [`heap::REGION_FLOOR`]).
+/// `v` must be a block inside a region, which [`heap::IN_REGION`] says. The
+/// word before any other block is not a region's address, whatever its count.
 unsafe fn owner(v: Word) -> *const Region {
     // Safety: the caller's.
     unsafe { *(v as *const Word).sub(1) as *const Region }
 }
 
 /// One more reference into the region holding `v`. Called where a share finds
-/// a count that says the block is in one.
+/// a count past the floor on a block whose bit says it is in one.
 ///
 /// # Safety
 ///
@@ -321,18 +341,23 @@ unsafe fn settled(r: *const Region, by: isize) {
     }
 }
 
-/// What the emitted counting helpers call, having found a count that says the
-/// block is inside a region: see `silo_llvm::emit`.
+/// What the emitted counting helpers call where a share has taken a block's
+/// count past [`heap::REGION_FLOOR`]: the region told, if the block is in
+/// one, and the count checked for room. See `silo_llvm::emit`.
 #[unsafe(no_mangle)]
 pub extern "C" fn silo_region_shared(v: Word) {
-    // Safety: the helper tested the count.
-    unsafe { shared(v) };
+    heap::shared_past_floor(v);
 }
 
+/// What they call where a block whose count was past the floor has lost a
+/// reference: the region told, if the block is in one -- which its bit says,
+/// and its count does not.
 #[unsafe(no_mangle)]
 pub extern "C" fn silo_region_erased(v: Word) {
-    // Safety: as above.
-    unsafe { erased(v) };
+    if heap::in_region(v) {
+        // Safety: its own bit says it is in a region.
+        unsafe { erased(v) };
+    }
 }
 
 /// One more reference into `r`.
@@ -399,6 +424,8 @@ unsafe fn released(r: *const Region, n: usize) {
         }
     }
     if heap::tracking() {
+        let off = |v: &Word| (heap::word(*v, 0) as u32).abs_diff(heap::STICKY) as usize;
+        MISCOUNTED.fetch_add(blocks(&inside).iter().map(off).sum(), Ordering::Relaxed);
         // Kept, and marked, for [`used_after_free`] -- its memory too, which a
         // late share writes a count into before it reaches the region.
         region.dead.store(true, Ordering::Relaxed);
@@ -458,13 +485,13 @@ fn room(inside: &mut Inside, need: usize) -> *mut Word {
     at
 }
 
-/// Is `v` a block region `r` already holds? Its count says whether it is in a
+/// Is `v` a block region `r` already holds? Its bit says whether it is in a
 /// region at all, and the word before it which one: two loads, however many
 /// chunks the region has. Looking through the chunks instead made every `add`
 /// to a large region -- a `TVar`'s, which grows with every write -- cost as
 /// much as the region is long, for each block it shared.
 fn holds(r: *const Region, v: Word) -> bool {
-    // Safety: a block whose count says it is inside a region.
+    // Safety: a block whose bit says it is inside a region.
     heap::in_region(v) && unsafe { owner(v) } == r
 }
 
@@ -555,7 +582,7 @@ fn copy(inside: &mut Inside, r: *const Region, v: Word, d: i64) -> Result<Word, 
             0,
             ((heap::len(b) as Word) << 32) | Word::from(heap::STICKY),
         );
-        heap::set_word(new, 1, heap::word(b, 1) & !heap::MARKS);
+        heap::set_word(new, 1, (heap::word(b, 1) & !heap::MARKS) | heap::IN_REGION);
         // A compact inside this one keeps its own region, which this copy of
         // the block now names as well.
         if heap::kind(new) == heap::COMPACT {
@@ -599,14 +626,13 @@ fn copy(inside: &mut Inside, r: *const Region, v: Word, d: i64) -> Result<Word, 
 /// The `Compact` block for a value in `r`, which holds two references to it:
 /// the block's own, given up in [`forget`] when the block dies, and -- when
 /// the value really is inside the region -- the one its field holds, given up
-/// where that field is erased like any other.
+/// where that field is erased like any other. So that one is taken like any
+/// other, by [`heap::share`], which counts it on the value's own block as well
+/// as the region: erasing takes one from both.
 fn compact_block(v: Word, d: i64, r: *const Region) -> Word {
-    // Only a reference can be in a region, and only a descriptor says a word
-    // is one: `42` is an even number, not the address of a block.
-    if d == desc::REF && heap::in_region(v) {
-        // Safety: the caller holds a reference for the block being built.
-        unsafe { retain(r) };
-    }
+    // A word that is no block, or no reference, is in no region, and `share`
+    // passes it over.
+    heap::share(v, d);
     heap::build(heap::COMPACT, 0, &[v, r as Word], &[d, desc::INT])
 }
 

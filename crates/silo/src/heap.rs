@@ -66,25 +66,65 @@ const DEAD: u64 = 1 << 16;
 /// erase -- see [`clean`].
 const MOVED: u64 = 1 << 17;
 /// The count a block inside a compact region is given on top of the
-/// references it has. It does two things at once, and [`crate::region`] has
-/// both: it puts the count out of reach of zero, so such a block is never
-/// freed on its own and never looks unique to the code that loads its fields;
-/// and it puts the count somewhere no ordinary block's ever is, so a share or
-/// an erase can tell it is touching a region from the count it has loaded
-/// anyway.
+/// references it has, which puts the count out of reach of zero: such a block
+/// is never freed on its own and never looks unique to the code that loads its
+/// fields. See [`crate::region`].
 pub const STICKY: u32 = 1 << 30;
 
-/// A count this big is a block inside a compact region and nothing else: half
-/// the bias, so no amount of drift in either direction is mistaken either
-/// way. `silo_llvm::emit`'s helpers test the same number inline.
+/// The least count a block inside a compact region can have: half the bias,
+/// so no amount of drift in either direction takes one below it. A share or an
+/// erase compares the count it has loaded anyway with this, and only past it
+/// asks [`IN_REGION`] -- which is what says, and the count alone never does:
+/// an ordinary block may be shared this often as well, and was once taken for
+/// one inside a region, and the word before it for its region. Past this,
+/// sharing is a call: `silo_llvm::emit`'s helpers test the same number inline.
 pub const REGION_FLOOR: u32 = STICKY / 2;
+
+/// The block lives inside a compact region: set in word 1 where it is copied
+/// into one ([`crate::region`]), and in no other block. Every other copy of a
+/// block drops it with the rest of [`MARKS`]. `silo_llvm::emit`'s helpers
+/// test the same bit, past [`REGION_FLOOR`].
+pub const IN_REGION: u64 = 1 << 21;
+
+/// The most references one block may have. A share past it stops the
+/// program, rather than let the count wrap round to zero -- "the only
+/// reference" -- while others are live. Every share the runtime makes past
+/// [`REGION_FLOOR`] checks, and so does every one the emitted helpers make in
+/// a program that can make a region; the room above this is more than any
+/// share can add between two checks.
+pub const MOST_REFERENCES: u32 = u32::MAX - REGION_FLOOR;
 
 /// Is `v` a block inside a compact region? Ask only of a word a descriptor
 /// says is a reference: an `Int` that happens to be even is not an address.
 #[inline]
 pub fn in_region(v: Word) -> bool {
+    is_block(v) && word(v, 1) & IN_REGION != 0
+}
+
+/// A share has taken the count of the block at `v` past [`REGION_FLOOR`]: tell
+/// its region, if it is in one, and stop the program if the count has reached
+/// [`MOST_REFERENCES`]. Out of line: it is the rare side of every share.
+#[cold]
+#[inline(never)]
+pub fn shared_past_floor(v: Word) {
     // Safety: a live block's count.
-    is_block(v) && unsafe { *(v as *const u32) } >= REGION_FLOOR
+    if unsafe { *(v as *const u32) } >= MOST_REFERENCES {
+        crate::fail("too many references to one value: a count has no room for more");
+    }
+    if word(v, 1) & IN_REGION != 0 {
+        // One more reference into the region this block is in, which is
+        // what keeps the region alive: see [`crate::region`].
+        // Safety: its own bit says it is in one.
+        unsafe { crate::region::shared(v) };
+    }
+}
+
+/// Is the block at `v`, whose count before an erase was `rc`, inside a
+/// region? The count first, which is loaded already and rules out nearly
+/// every block; then the bit, which is what says.
+#[inline(always)]
+fn erased_in_region(v: Word, rc: u32) -> bool {
+    rc > REGION_FLOOR && word(v, 1) & IN_REGION != 0
 }
 
 /// Its kind is one a cycle can contain: a `Ref` or a mutable array, which is
@@ -98,8 +138,9 @@ pub const MUTABLE: u64 = 1 << 18;
 /// colour, whether the block is waiting in that heap's candidate list, and
 /// whether it died while it waited. A block copied into another heap
 /// ([`crate::parcel`]) keeps none of it. [`MUTABLE`] is not here: that is
-/// about the kind, which the copy keeps.
-pub const MARKS: u64 = (3 << COLOUR_SHIFT) | BUFFERED | DEAD | MOVED | DEFERRED;
+/// about the kind, which the copy keeps. [`IN_REGION`] is: no copy is in a
+/// region, unless the region makes it, and says so itself.
+pub const MARKS: u64 = (3 << COLOUR_SHIFT) | BUFFERED | DEAD | MOVED | DEFERRED | IN_REGION;
 
 /// Waiting in the oversized list for a walk with no budget (see
 /// [`Heap::set_oversized`]): until then, a walk from another candidate that
@@ -720,7 +761,10 @@ pub fn share_n(v: Word, d: i64, n: usize) {
     } else {
         // Safety: a live block's count.
         let rc = unsafe { &mut *(v as *mut u32) };
-        *rc += n as u32;
+        match u32::try_from(n).ok().and_then(|n| rc.checked_add(n)) {
+            Some(more) if more < MOST_REFERENCES => *rc = more,
+            _ => crate::fail("too many references to one value: a count has no room for more"),
+        }
     }
 }
 
@@ -732,10 +776,7 @@ pub fn share(v: Word, d: i64) {
         let rc = unsafe { &mut *(v as *mut u32) };
         *rc += 1;
         if *rc > REGION_FLOOR {
-            // One more reference into the region this block is in, which is
-            // what keeps the region alive: see [`crate::region`].
-            // Safety: the count says it is in one.
-            unsafe { crate::region::shared(v) };
+            shared_past_floor(v);
         }
     }
 }
@@ -749,11 +790,11 @@ pub fn erase(v: Word, d: i64) {
         if *rc == 0 {
             died(v);
         } else {
-            let region = *rc > REGION_FLOOR;
+            let region = erased_in_region(v, *rc);
             *rc -= 1;
             if region {
-                // Safety: the count says it is in a region. The region cannot
-                // go under us: this is one of its own references.
+                // Safety: its own bit says it is in a region. The region
+                // cannot go under us: this is one of its own references.
                 unsafe { crate::region::erased(v) };
             } else if crate::cycles::trial() {
                 crate::cycles::silo_candidate(v);
@@ -1294,18 +1335,18 @@ impl Heap {
 
     /// One reference fewer to the block at `x`, from inside the collector,
     /// which has this heap in hand already: `erase`, without looking the heap
-    /// up again. For a leaf -- a string, a big integer, a compact -- which is
-    /// never a candidate.
+    /// up again. For a leaf -- a string, a big integer, a compact, a block
+    /// inside a region -- which is never a candidate.
     pub(crate) fn let_go(&mut self, x: Word) {
         // Safety: a live block's count.
         let rc = unsafe { &mut *(x as *mut u32) };
         if *rc == 0 {
             self.defer(ptr(x), 0);
         } else {
-            let region = *rc > REGION_FLOOR;
+            let region = erased_in_region(x, *rc);
             *rc -= 1;
             if region {
-                // Safety: the count says it is in a region.
+                // Safety: its own bit says it is in a region.
                 unsafe { crate::region::erased(x) };
             }
         }
@@ -1487,10 +1528,10 @@ impl Heap {
                 self.dead(x);
             }
         } else {
-            let region = *rc > REGION_FLOOR;
+            let region = erased_in_region(x, *rc);
             *rc -= 1;
             if region {
-                // Safety: the count says it is inside a region.
+                // Safety: its own bit says it is inside a region.
                 unsafe { crate::region::erased(x) };
             } else if cycles && matches!(kind(x), CELL | MUT_ARRAY) {
                 self.candidate(x);
